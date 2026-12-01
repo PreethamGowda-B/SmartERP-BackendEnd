@@ -18,9 +18,11 @@ const POLICY_KEY = 'attendance_policy';
 // This setting is read by most dashboard, attendance, and background-job
 // requests. Keep a short process-local cache so a burst does not turn one
 // immutable policy row into dozens of database transactions.
+const { redisClient } = require('../utils/redis');
+
 const POLICY_CACHE_TTL_MS = Math.min(
   60_000,
-  Math.max(0, Number.parseInt(process.env.ATTENDANCE_POLICY_CACHE_MS || '10000', 10) || 0)
+  Math.max(0, Number.parseInt(process.env.ATTENDANCE_POLICY_CACHE_MS || '60000', 10) || 0)
 );
 const policyCache = new Map();
 const policyLoads = new Map();
@@ -138,20 +140,32 @@ async function getCompanyPolicy(companyId, queryable) {
 
   let load = policyLoads.get(key);
   if (!load) {
-    load = getCompanyPolicyEntry(companyId, queryable)
-      .then((entry) => {
-        policyCache.set(key, { policy: entry.policy, expiresAt: Date.now() + POLICY_CACHE_TTL_MS });
-        if (policyCache.size > 2000) {
-          const now = Date.now();
-          for (const [cacheKey, cacheEntry] of policyCache) {
-            if (cacheEntry.expiresAt <= now) policyCache.delete(cacheKey);
+    load = (async () => {
+      if (redisClient && redisClient.status === 'ready') {
+        try {
+          const redisVal = await redisClient.get(`attendance_policy:${key}`);
+          if (redisVal) {
+            const parsed = validatePolicy(JSON.parse(redisVal));
+            policyCache.set(key, { policy: parsed, expiresAt: Date.now() + POLICY_CACHE_TTL_MS });
+            return parsed;
           }
+        } catch (_) {}
+      }
+      const entry = await getCompanyPolicyEntry(companyId, queryable);
+      policyCache.set(key, { policy: entry.policy, expiresAt: Date.now() + POLICY_CACHE_TTL_MS });
+      if (policyCache.size > 2000) {
+        const now = Date.now();
+        for (const [cacheKey, cacheEntry] of policyCache) {
+          if (cacheEntry.expiresAt <= now) policyCache.delete(cacheKey);
         }
-        return entry.policy;
-      })
-      .finally(() => {
-        if (policyLoads.get(key) === load) policyLoads.delete(key);
-      });
+      }
+      if (redisClient && redisClient.status === 'ready') {
+        redisClient.set(`attendance_policy:${key}`, JSON.stringify(entry.policy), 'EX', Math.max(1, Math.ceil(POLICY_CACHE_TTL_MS / 1000))).catch(() => {});
+      }
+      return entry.policy;
+    })().finally(() => {
+      if (policyLoads.get(key) === load) policyLoads.delete(key);
+    });
     policyLoads.set(key, load);
   }
   return load;
@@ -177,6 +191,9 @@ async function saveCompanyPolicy(companyId, updatedBy, input, queryable) {
     [String(companyId), POLICY_KEY, JSON.stringify(policy), updatedBy || null],
   );
   policyCache.delete(String(companyId));
+  if (redisClient && redisClient.status === 'ready') {
+    await redisClient.del(`attendance_policy:${String(companyId)}`).catch(() => {});
+  }
   return policy;
 }
 

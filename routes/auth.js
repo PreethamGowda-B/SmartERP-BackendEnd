@@ -129,6 +129,7 @@ passport.use(
       passReqToCallback: true,
     },
     async (req, _accessToken, _refreshToken, profile, done) => {
+      return storage.run({ isWebRequest: true, role: 'super_admin' }, async () => {
       try {
         const email = profile.emails && profile.emails[0] && profile.emails[0].value;
         const googleId = profile.id;
@@ -313,6 +314,7 @@ passport.use(
       } catch (err) {
         return done(err, null);
       }
+      });
     }
   )
 );
@@ -1202,19 +1204,23 @@ router.post("/login", async (req, res) => {
   };
 
   try {
-    let result = await pool.query(
-      "SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1",
-      [identifier]
-    );
-    if (result.rows.length === 0 && !identifier.includes("@")) {
-      const nameMatches = await pool.query(
-        "SELECT * FROM users WHERE LOWER(name) = $1 LIMIT 2",
+    const authLookup = await storage.run({ isWebRequest: true, role: 'super_admin' }, async () => {
+      let result = await pool.query(
+        "SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1",
         [identifier]
       );
-      if (nameMatches.rows.length === 1) {
-        result = nameMatches;
+      if (result.rows.length === 0 && !identifier.includes("@")) {
+        const nameMatches = await pool.query(
+          "SELECT * FROM users WHERE LOWER(name) = $1 LIMIT 2",
+          [identifier]
+        );
+        if (nameMatches.rows.length === 1) {
+          result = nameMatches;
+        }
       }
-    }
+      return result;
+    });
+    const result = authLookup;
     if (result.rows.length === 0) {
       await recordFailedAttempt();
       emitSecurityEvent({
@@ -1258,9 +1264,11 @@ router.post("/login", async (req, res) => {
 
     // Check if company is suspended (Only if not super_admin)
     if (user.role !== 'super_admin' && user.company_id) {
-      const companyRes = await pool.query(
-        "SELECT status, COALESCE(NULLIF(to_jsonb(c)->>'is_suspended', ''), 'false') as is_susp FROM companies c WHERE c.id::text = $1::text OR to_jsonb(c)->>'company_id' = $1::text LIMIT 1",
-        [user.company_id]
+      const companyRes = await storage.run({ isWebRequest: true, role: 'super_admin' }, () =>
+        pool.query(
+          "SELECT status, COALESCE(NULLIF(to_jsonb(c)->>'is_suspended', ''), 'false') as is_susp FROM companies c WHERE c.id::text = $1::text OR to_jsonb(c)->>'company_id' = $1::text LIMIT 1",
+          [user.company_id]
+        )
       );
       if (companyRes.rows.length > 0 && (companyRes.rows[0].status === 'suspended' || companyRes.rows[0].is_susp === 'true')) {
         console.warn(`🛑 Login blocked for suspended company user: ${identifier}`);

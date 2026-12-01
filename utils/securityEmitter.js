@@ -8,6 +8,7 @@
  */
 
 const { pool } = require('../db');
+const { storage } = require('../middleware/als');
 const { redisClient } = require('./redis');
 const logger = require('./logger');
 
@@ -84,7 +85,7 @@ function emitSecurityEvent(eventData) {
       let eventPersisted = false;
       if (pool && pool.query) {
         try {
-          await pool.query(
+          await storage.run({ isWebRequest: false, role: 'super_admin' }, () => pool.query(
           `INSERT INTO security_events 
            (company_id, user_id, event_type, severity, ip_address, user_agent, endpoint, http_method, status_code, metadata, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
@@ -100,7 +101,7 @@ function emitSecurityEvent(eventData) {
             statusCode,
             JSON.stringify(cleanMetadata),
           ]
-          );
+          ));
           eventPersisted = true;
         } catch (dbErr) {
           logger.warn(`SecurityEmitter DB Insert Warning: ${dbErr.message}`);

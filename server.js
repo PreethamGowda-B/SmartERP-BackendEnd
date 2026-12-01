@@ -1210,6 +1210,13 @@ const totalCPUs = require('os').cpus().length;
 // We recommend 2 workers for 512MB, 4 for 1GB.
 const WORKER_COUNT = process.env.WEB_CONCURRENCY || Math.min(totalCPUs, 2);
 
+// Shutdown and worker state must be declared at module scope before cluster/listen
+// so app.listen() and registerGracefulShutdown() never hit a Temporal Dead Zone.
+let httpServer = null;
+let errorLogRetentionTimer = null;
+let refreshTokenCleanupTimer = null;
+let backgroundWorkersStarted = false;
+
 if (cluster.isPrimary && process.env.NODE_ENV === 'production') {
 
   logger.info('Master process running', { pid: process.pid });
@@ -1394,11 +1401,6 @@ module.exports = app;
 
 // ✅ Graceful shutdown — drain in-flight requests before closing DB pool
 // This prevents connection errors on Render deploys and SIGTERM events.
-let httpServer = null;
-let errorLogRetentionTimer = null;
-let refreshTokenCleanupTimer = null;
-let backgroundWorkersStarted = false;
-
 async function stopBackgroundProcessors() {
   const stops = [];
   for (const [file, method] of [

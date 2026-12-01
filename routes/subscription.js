@@ -93,17 +93,11 @@ router.get('/status', loadPlan, async (req, res) => {
       ),
       pool.query('SELECT COALESCE(SUM(file_size_bytes), 0)::text AS bytes FROM company_storage_usage WHERE company_id = $1', [companyId]),
       pool.query(
-        `SELECT is_on_trial, trial_ends_at, trial_started_at, subscription_expires_at, is_first_login, billing_cycle, subscription_status
-         FROM companies WHERE id = $1`,
+        `SELECT is_on_trial, trial_ends_at, trial_started_at, subscription_expires_at, is_first_login,
+                NULLIF(to_jsonb(c)->>'billing_cycle', '') AS billing_cycle, subscription_status
+         FROM companies c WHERE c.id = $1`,
         [companyId]
-      ).catch(async () => {
-        // Fallback if billing_cycle column doesn't exist yet on companies
-        return pool.query(
-          `SELECT is_on_trial, trial_ends_at, trial_started_at, subscription_expires_at, is_first_login, subscription_status
-           FROM companies WHERE id = $1`,
-          [companyId]
-        );
-      }),
+      ),
       pool.query(
         `SELECT metadata FROM subscription_events WHERE company_id = $1 ORDER BY created_at DESC LIMIT 1`,
         [companyId]

@@ -453,18 +453,6 @@ const handleJobAccept = async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Check job access — employee must be able to see the job
-    const checkJob = await client.query(
-      'SELECT * FROM jobs WHERE id = $1 AND (assigned_to = $2 OR visible_to_all = true) AND company_id::text = $3',
-      [id, req.user.id, String(req.user.companyId)]
-    );
-
-    if (checkJob.rows.length === 0) {
-      await client.query('ROLLBACK');
-      releaseClient();
-      return res.status(403).json({ message: 'Job not assigned to you' });
-    }
-
     const result = await client.query(
       `UPDATE jobs
         SET employee_status = 'accepted',
@@ -489,7 +477,7 @@ const handleJobAccept = async (req, res) => {
             END
         WHERE id = $1
           AND company_id::text = $3
-          AND (assigned_to IS NULL OR assigned_to = $2)
+          AND (assigned_to = $2 OR (assigned_to IS NULL AND visible_to_all = true))
           AND (employee_status IN ('assigned', 'pending') OR employee_status IS NULL)
         RETURNING *`,
       [id, req.user.id, String(req.user.companyId)]
@@ -502,6 +490,9 @@ const handleJobAccept = async (req, res) => {
       releaseClient();
 
       const cur = current.rows[0];
+      if (!cur || String(cur.company_id) !== String(req.user.companyId) || (cur.assigned_to && String(cur.assigned_to) !== String(req.user.id) && !cur.visible_to_all)) {
+        return res.status(403).json({ message: 'Job not assigned to you' });
+      }
 
       console.warn(`[jobs/accept] UPDATE returned 0 rows for job ${id}. ` +
         `employee_status=${cur?.employee_status}, assigned_to=${cur?.assigned_to}, ` +
@@ -521,9 +512,11 @@ const handleJobAccept = async (req, res) => {
 
     const acceptedJob = result.rows[0];
 
-    // Fetch employee name using the existing client connection before commit
-    const userInfo = await client.query('SELECT name FROM users WHERE id = $1', [req.user.id]);
-    const employeeName = userInfo.rows[0]?.name || req.user.name || 'Employee';
+    let employeeName = req.user.name;
+    if (!employeeName) {
+      const userInfo = await client.query('SELECT name FROM users WHERE id = $1', [req.user.id]);
+      employeeName = userInfo.rows[0]?.name || 'Employee';
+    }
 
     if (acceptedJob?.machine_id) {
       await client.query(

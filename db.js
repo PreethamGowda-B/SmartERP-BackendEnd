@@ -193,12 +193,12 @@ function attachTransactionScopedRls(client, context) {
     const ownsTransaction = !inTransaction;
     if (ownsTransaction) await begin();
     try {
-      const result = await rawQuery(text, values);
       if (ownsTransaction) {
-        await rawQuery('COMMIT');
+        const [result] = await Promise.all([rawQuery(text, values), rawQuery('COMMIT')]);
         inTransaction = false;
+        return result;
       }
-      return result;
+      return await rawQuery(text, values);
     } catch (error) {
       if (ownsTransaction && inTransaction) {
         try { await rawQuery('ROLLBACK'); } catch (_) {}

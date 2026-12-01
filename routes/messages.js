@@ -257,21 +257,18 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ message: 'Message too long (max 2000 characters)' });
     }
 
-    // Verify requester is a participant of the conversation
-    const participantCheck = await pool.query(
-      `SELECT id FROM conversation_participants WHERE conversation_id = $1 AND user_id::text = $2`,
+    // Verify requester is a participant AND resolve recipient in a single query
+    const participantsResult = await pool.query(
+      `SELECT user_id, (user_id::text = $2) AS is_sender
+       FROM conversation_participants
+       WHERE conversation_id = $1`,
       [conversation_id, String(senderId)]
     );
-    if (participantCheck.rows.length === 0) {
+    const isParticipant = participantsResult.rows.some(r => r.is_sender);
+    if (!isParticipant) {
       return res.status(403).json({ message: 'Access denied — you are not a participant in this conversation' });
     }
-
-    // Get the other participant's user_id
-    const otherParticipantResult = await pool.query(
-      `SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id::text != $2`,
-      [conversation_id, String(senderId)]
-    );
-    const recipientId = otherParticipantResult.rows[0]?.user_id ?? null;
+    const recipientId = participantsResult.rows.find(r => !r.is_sender)?.user_id ?? null;
 
     const trimmedContent = String(msgContent || '').trim();
     const mediaUrl = attachment?.media_url || attachment?.file_url || null;
@@ -388,24 +385,18 @@ router.post('/', async (req, res) => {
 
     const sentMessage = result.rows[0];
 
-    // Update conversation's updated_at
-    await pool.query(
-      `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
-      [conversation_id]
-    );
-
-    // Get sender info for notifications
-    let senderName = 'User';
-    let senderRole = 'employee';
-    try {
-      const senderInfo = await pool.query(
-        `SELECT name, role FROM users WHERE id::text = $1`,
-        [String(senderId)]
-      );
-      senderName = senderInfo.rows[0]?.name ?? 'User';
-      senderRole = senderInfo.rows[0]?.role ?? 'employee';
-    } catch (infoErr) {
-      console.warn('⚠️ Could not fetch sender info:', infoErr.message);
+    let senderName = req.user.name || null;
+    const senderRole = req.user.role || 'employee';
+    if (!senderName) {
+      try {
+        const senderInfo = await pool.query(
+          `SELECT name FROM users WHERE id::text = $1 LIMIT 1`,
+          [String(senderId)]
+        );
+        senderName = senderInfo.rows[0]?.name ?? 'User';
+      } catch (infoErr) {
+        senderName = 'User';
+      }
     }
 
     // Build attachment payload for SSE (if any)
@@ -418,7 +409,7 @@ router.post('/', async (req, res) => {
       media_type: mediaType || msgType,
     } : undefined;
 
-    // Broadcast real-time SSE event to recipient
+    // Broadcast real-time SSE event immediately (non-blocking)
     if (recipientId) {
       try {
         broadcastToUser(recipientId, {
@@ -437,9 +428,30 @@ router.post('/', async (req, res) => {
       } catch (broadcastErr) {
         console.warn('⚠️ broadcastToUser failed:', broadcastErr.message);
       }
+    }
 
-      // Push notification to recipient (asynchronous background worker to eliminate sending delay)
-      (async () => {
+    // Respond immediately so UI feels instant
+    res.status(201).json({
+      id: sentMessage.id,
+      conversation_id: sentMessage.conversation_id,
+      sender_id: sentMessage.sender_id,
+      sender_name: senderName,
+      content: sentMessage.content,
+      message_type: sentMessage.message_type,
+      created_at: sentMessage.created_at,
+      is_mine: true,
+      receipt: 'sent',
+      ...(attachmentPayload ? { attachment: attachmentPayload } : {}),
+    });
+
+    // Update conversation timestamp & push notification in background
+    setImmediate(async () => {
+      await pool.query(
+        `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
+        [conversation_id]
+      ).catch(() => {});
+
+      if (recipientId) {
         try {
           const recipientInfo = await pool.query(
             `SELECT role FROM users WHERE id::text = $1`,
@@ -468,20 +480,7 @@ router.post('/', async (req, res) => {
         } catch (notifErr) {
           console.error('❌ Failed to send message notification in background:', notifErr);
         }
-      })().catch(err => console.error('❌ Async notification worker failed:', err));
-    }
-
-    res.status(201).json({
-      id: sentMessage.id,
-      conversation_id: sentMessage.conversation_id,
-      sender_id: sentMessage.sender_id,
-      sender_name: senderName,
-      content: sentMessage.content,
-      message_type: sentMessage.message_type,
-      created_at: sentMessage.created_at,
-      is_mine: true,
-      receipt: 'sent',
-      ...(attachmentPayload ? { attachment: attachmentPayload } : {}),
+      }
     });
   } catch (err) {
     console.error('Error sending message:', err);

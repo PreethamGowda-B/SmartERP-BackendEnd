@@ -14,9 +14,11 @@ const FAST_PATH_POLICIES = Object.freeze({
   gst: Object.freeze({ scopes: ['gst'], roles: ['owner', 'admin'], boundary: 'company' }),
   finance_gst_mixed: Object.freeze({ scopes: ['finance', 'gst'], roles: ['owner', 'admin'], boundary: 'company' }),
   pending_leave: Object.freeze({ scopes: ['hr'], roles: ['owner', 'admin', 'hr', 'employee'], boundary: 'role-dependent' }),
+  agent_action: Object.freeze({ scopes: ['general'], roles: ['owner', 'admin', 'hr'], boundary: 'company' }),
 });
 
 const PROTECTED_INTENT_PATTERN = /\b(attendance|clock(?:ed)?\s*in|absent|late arrival|payroll|salary|payout|inventory|stock|materials?|gst|gstr|tax|invoice|revenue|receivables?|finance|financial|leave|job|jobs|task|tasks|employee|employees|customer|customers)\b/i;
+const ACTION_INTENT_PATTERN = /\b(create|add|new|schedule|assign|update|edit|delete|remove|approve|reject|complete|close|cancel|record|generate)\b/i;
 
 function containsAny(prompt, patterns) {
   return patterns.some((pattern) => pattern.test(prompt));
@@ -95,6 +97,10 @@ function classifyAiFastPathIntent(prompt, role) {
   if (/\b(active\s+jobs?|in[ -]?progress\s+jobs?)\b/i.test(text)) return { key: 'active_jobs', protected: true, deterministic: true };
 
   if (/\b(inventory|low\s+stock|stock|materials?)\b/i.test(text)) return { key: 'inventory', protected: true, deterministic: true };
+
+  if (ACTION_INTENT_PATTERN.test(text) && PROTECTED_INTENT_PATTERN.test(text)) {
+    return { key: 'agent_action', protected: true, deterministic: false, providerScopes: ['general'] };
+  }
 
   if (PROTECTED_INTENT_PATTERN.test(text)) return { key: 'unknown_protected', protected: true, deterministic: false };
   return { key: 'general', protected: false, deterministic: false };

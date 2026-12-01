@@ -217,10 +217,10 @@ function createFinancePaymentsReadHandler(query = (...args) => pool.query(...arg
       const payRes = await query(
         `SELECT p.*, i.invoice_number, i.customer_name
          FROM invoice_payments p
-         LEFT JOIN invoices i ON p.invoice_id = i.id AND p.company_id = i.company_id
-         WHERE p.company_id = $1
+         LEFT JOIN invoices i ON p.invoice_id::text = i.id::text AND p.company_id::text = i.company_id::text
+         WHERE p.company_id::text = $1::text
          ORDER BY p.payment_date DESC`,
-        [companyId]
+        [String(companyId)]
       );
 
       return res.json({ success: true, payments: payRes.rows });

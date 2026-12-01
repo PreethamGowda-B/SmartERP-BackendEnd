@@ -95,10 +95,12 @@ router.get('/', authenticateToken, async (req, res) => {
 
     // 8. Recent Service Tickets / Jobs (Latest 10)
     const recentJobsRes = await pool.query(
-      `SELECT id, title, priority, status, service_type, created_at, customer_name
-       FROM jobs
-       WHERE (company_id::text = $1::text OR company_id = $2)
-       ORDER BY created_at DESC LIMIT 10`,
+      `SELECT j.id, j.title, j.priority, j.status, j.service_type, j.created_at,
+              COALESCE(to_jsonb(j)->>'customer_name', c.name, '') AS customer_name
+       FROM jobs j
+       LEFT JOIN customers c ON c.id::text = j.customer_id::text
+       WHERE (j.company_id::text = $1::text OR j.company_id = $2)
+       ORDER BY j.created_at DESC LIMIT 10`,
       [companyId.toString(), parseInt(companyId, 10) || 1]
     ).catch(() => ({ rows: [] }));
 

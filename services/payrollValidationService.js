@@ -31,12 +31,16 @@ async function readSources(client, companyId, month, year) {
     `SELECT p.id::text AS id, p.company_id::text AS company_id,
             COALESCE(u.id::text, p.employee_id::text) AS employee_id, p.employee_email,
             COALESCE(u.name, p.employee_name, NULLIF(split_part(p.employee_email, '@', 1), '')) AS employee_name,
-            u.email, u.is_active, u.phone AS user_phone,
-            ep.phone AS profile_phone, ep.is_active AS profile_is_active,
-            ep.hire_date,
+            u.email, u.is_active, to_jsonb(u)->>'phone' AS user_phone,
+            to_jsonb(ep)->>'phone' AS profile_phone,
+            (to_jsonb(ep)->>'is_active')::boolean AS profile_is_active,
+            to_jsonb(ep)->>'hire_date' AS hire_date,
             p.payroll_month, p.payroll_year, p.base_salary, p.extra_amount,
             p.salary_increment, p.deduction, p.total_salary,
-            p.present_days, p.absent_days, p.half_days, p.total_working_hours,
+            (to_jsonb(p)->>'present_days')::int AS present_days,
+            (to_jsonb(p)->>'absent_days')::int AS absent_days,
+            (to_jsonb(p)->>'half_days')::int AS half_days,
+            (to_jsonb(p)->>'total_working_hours')::numeric AS total_working_hours,
             p.remarks, p.created_at, p.updated_at
        FROM payroll p
        LEFT JOIN users u
@@ -53,8 +57,10 @@ async function readSources(client, companyId, month, year) {
   const payroll = payrollResult.rows;
 
   const employeesResult = await client.query(
-    `SELECT u.id::text AS id, u.name, u.email, u.is_active, u.phone AS user_phone, u.created_at,
-            ep.phone AS profile_phone, ep.is_active AS profile_is_active, ep.hire_date,
+    `SELECT u.id::text AS id, u.name, u.email, u.is_active, to_jsonb(u)->>'phone' AS user_phone, u.created_at,
+            to_jsonb(ep)->>'phone' AS profile_phone,
+            (to_jsonb(ep)->>'is_active')::boolean AS profile_is_active,
+            to_jsonb(ep)->>'hire_date' AS hire_date,
             to_jsonb(ep)->>'status' AS profile_status
        FROM users u
        LEFT JOIN employee_profiles ep ON ep.user_id::text = u.id::text

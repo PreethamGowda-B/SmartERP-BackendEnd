@@ -127,15 +127,17 @@ router.post('/clock-in', authenticateToken, async (req, res) => {
     const clockInTime = new Date();
     const currentPolicy = await AttendancePolicy.getCompanyPolicy(companyId, pool);
     const today = AttendancePolicy.localDate(clockInTime, currentPolicy.timezone);
-    const { record, policy, created } = await withAttendanceTransaction(async (client) => {
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [AttendancePolicy.policyLockKey(companyId, today)]);
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [AttendancePolicy.lockKey(userId, companyId, today)]);
-      const member = await client.query('SELECT id FROM users WHERE id = $1 AND company_id::text = $2::text AND role = $3 LIMIT 1', [userId, String(companyId), 'employee']);
+    const { record, policy, created, employeeName } = await withAttendanceTransaction(async (client) => {
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtext($1)), pg_advisory_xact_lock(hashtext($2))',
+        [AttendancePolicy.policyLockKey(companyId, today), AttendancePolicy.lockKey(userId, companyId, today)]
+      );
+      const member = await client.query('SELECT id, name FROM users WHERE id = $1 AND company_id::text = $2::text AND role = $3 LIMIT 1', [userId, String(companyId), 'employee']);
       if (!member.rows.length) throw Object.assign(new Error('Employee does not belong to this company'), { statusCode: 403 });
       const companyPolicy = await AttendancePolicy.getCompanyPolicy(companyId, client);
       const existing = await client.query('SELECT * FROM attendance WHERE user_id = $1 AND company_id::text = $2::text AND date = $3 ORDER BY created_at ASC FOR UPDATE', [userId, String(companyId), today]);
       if (existing.rows.length > 1) throw Object.assign(new Error('Multiple attendance records exist for this employee and work date; owner review is required'), { statusCode: 409 });
-      if (existing.rows[0]?.check_in_time) return { record: existing.rows[0], policy: companyPolicy, created: false };
+      if (existing.rows[0]?.check_in_time) return { record: existing.rows[0], policy: companyPolicy, created: false, employeeName: member.rows[0].name || 'Employee' };
       const eligibility = AttendancePolicy.evaluateClockIn(clockInTime, companyPolicy);
       if (!eligibility.allowed) throw Object.assign(new Error(eligibility.reason), { statusCode: 400, code: eligibility.code });
       let result;
@@ -144,7 +146,7 @@ router.post('/clock-in', authenticateToken, async (req, res) => {
       } else {
         result = await client.query(`INSERT INTO attendance (user_id, company_id, date, check_in_time, is_late, status, clock_in_method, biometric_device_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW()) RETURNING *`, [userId, companyId, today, clockInTime, eligibility.is_late, eligibility.status, method, biometric_device_id || null]);
       }
-      return { record: result.rows[0], policy: companyPolicy, created: true };
+      return { record: result.rows[0], policy: companyPolicy, created: true, employeeName: member.rows[0].name || 'Employee' };
     });
     const isLate = Boolean(record.is_late);
     const isHalfDay = record.status === 'half_day';
@@ -155,59 +157,54 @@ router.post('/clock-in', authenticateToken, async (req, res) => {
     const statusLabel = isHalfDay ? 'Half Day' : isLate ? 'Late' : 'Present';
     console.log(`✅ Clock-in recorded for user ${userId} at ${formatPolicyTime(clockInTime, policy.timezone)} — ${statusLabel} (${method})`);
 
-    // Send notification to owners about employee clock-in
-    try {
-      const userInfo = await pool.query('SELECT name FROM users WHERE id = $1', [userId]);
-      const employeeName = userInfo.rows[0]?.name || 'Employee';
-
-      await createNotificationForOwners({
-        company_id: companyId,
-        type: 'employee_clock_in',
-        idempotency_key: `attendance_clock_in:${companyId}:${record.id}`,
-        title: 'Employee Clocked In',
-        message: `${employeeName} clocked in at ${formatPolicyTime(clockInTime, policy.timezone)} (${statusLabel})`,
-        priority: isHalfDay ? 'high' : isLate ? 'medium' : 'low',
-        data: { employee_id: userId, attendance_id: record.id, is_late: isLate, status: provisionalStatus, url: '/owner/attendance' }
-      });
-
-      console.log(`✅ Notified owners about clock-in`);
-    } catch (notifErr) {
-      console.error('❌ Failed to send clock-in notification to owners:', notifErr);
-    }
-
-    // Send late / half-day notification to employee
-    if (isHalfDay) {
-      try {
-        await createNotification({
-          user_id: userId,
-          company_id: companyId,
-          type: 'attendance_half_day',
-          title: 'Half Day Recorded',
-          message: `You clocked in at ${formatPolicyTime(clockInTime, policy.timezone)} — recorded as Half Day.`,
-          priority: 'medium',
-          data: { attendance_id: record.id, url: '/employee/attendance' }
-        });
-      } catch (notifErr) {
-        console.error('❌ Failed to send half-day notification:', notifErr);
-      }
-    } else if (isLate) {
-      try {
-        await createNotification({
-          user_id: userId,
-          company_id: companyId,
-          type: 'attendance_late',
-          title: 'Late Clock-In',
-          message: `You clocked in late at ${formatPolicyTime(clockInTime, policy.timezone)}.`,
-          priority: 'low',
-          data: { attendance_id: record.id, url: '/employee/attendance' }
-        });
-      } catch (notifErr) {
-        console.error('❌ Failed to send late notification:', notifErr);
-      }
-    }
-
-    // Return record with status label for the frontend
+    // Return record immediately; dispatch non-critical notifications in background
     res.json({ ...record, status_label: statusLabel });
+
+    setImmediate(async () => {
+      try {
+        await createNotificationForOwners({
+          company_id: companyId,
+          type: 'employee_clock_in',
+          idempotency_key: `attendance_clock_in:${companyId}:${record.id}`,
+          title: 'Employee Clocked In',
+          message: `${employeeName} clocked in at ${formatPolicyTime(clockInTime, policy.timezone)} (${statusLabel})`,
+          priority: isHalfDay ? 'high' : isLate ? 'medium' : 'low',
+          data: { employee_id: userId, attendance_id: record.id, is_late: isLate, status: provisionalStatus, url: '/owner/attendance' }
+        });
+      } catch (notifErr) {
+        console.error('❌ Failed to send clock-in notification to owners:', notifErr);
+      }
+
+      if (isHalfDay) {
+        try {
+          await createNotification({
+            user_id: userId,
+            company_id: companyId,
+            type: 'attendance_half_day',
+            title: 'Half Day Recorded',
+            message: `You clocked in at ${formatPolicyTime(clockInTime, policy.timezone)} — recorded as Half Day.`,
+            priority: 'medium',
+            data: { attendance_id: record.id, url: '/employee/attendance' }
+          });
+        } catch (notifErr) {
+          console.error('❌ Failed to send half-day notification:', notifErr);
+        }
+      } else if (isLate) {
+        try {
+          await createNotification({
+            user_id: userId,
+            company_id: companyId,
+            type: 'attendance_late',
+            title: 'Late Clock-In',
+            message: `You clocked in late at ${formatPolicyTime(clockInTime, policy.timezone)}.`,
+            priority: 'low',
+            data: { attendance_id: record.id, url: '/employee/attendance' }
+          });
+        } catch (notifErr) {
+          console.error('❌ Failed to send late notification:', notifErr);
+        }
+      }
+    });
   } catch (err) {
     console.error('❌ Clock-in error:', err);
     res.status(err.statusCode || 500).json({ message: err.statusCode ? err.message : 'Server error during clock-in', ...(err.code ? { code: err.code } : {}) });

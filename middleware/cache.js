@@ -6,7 +6,7 @@
 
 'use strict';
 
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 const NodeCache = require('node-cache');
 const localHttpCache = new NodeCache({ stdTTL: 60, checkperiod: 120, maxKeys: 1000 });
 

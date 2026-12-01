@@ -113,8 +113,8 @@ test('db.js sets SET LOCAL ROLE smarterp_superadmin for role=super_admin and res
   assert.match(dbSource, /set_config\('app\.bypass_rls', \$1, true\)/);
 
   // Verify error rollback cleanup in attachTransactionScopedRls
-  assert.match(dbSource, /if \(ownsTransaction && inTransaction\) \{\s*try \{ await rawQuery\('ROLLBACK'\); \} catch \(_\) \{\}\s*inTransaction = false;/);
-  assert.match(dbSource, /client\.release = function \(error\) \{\s*if \(!inTransaction\) return rawRelease\(error\);\s*inTransaction = false;\s*rawQuery\('ROLLBACK'\)/);
+  assert.match(dbSource, /if \(ownsTransaction && (?:state\.)?inTransaction\) \{\s*try \{ await rawQuery\('ROLLBACK'\); \} catch \(_\) \{\}\s*(?:state\.)?inTransaction = false;/);
+  assert.match(dbSource, /client\.release = function \(error\) \{[\s\S]*?if \(!(?:state\.)?inTransaction\) return rawRelease\(error\);\s*(?:state\.)?inTransaction = false;\s*rawQuery\('ROLLBACK'\)/);
 
   // Verify mock client reuse: role=super_admin followed by tenant role=owner
   const client = makeMockPgClient();
@@ -128,6 +128,16 @@ test('db.js sets SET LOCAL ROLE smarterp_superadmin for role=super_admin and res
   await storage.run({ isWebRequest: true, role: 'super_admin' }, () => client.query('SELECT 1'));
   await storage.run({ isWebRequest: true, companyId: '1', role: 'owner', bypassRls: false }, () => client.query('SELECT 2'));
   assert.deepEqual(sqls, ['SELECT 1', 'SELECT 2']);
+
+  // Verify attachTransactionScopedRls is idempotent on reused clients (never stacks wrappers)
+  const { attachTransactionScopedRls } = require('../db');
+  const pooledClient = makeMockPgClient();
+  attachTransactionScopedRls(pooledClient, { isWebRequest: true, companyId: '1', role: 'owner' });
+  const queryRefAfterFirst = pooledClient.query;
+  const releaseRefAfterFirst = pooledClient.release;
+  attachTransactionScopedRls(pooledClient, { isWebRequest: true, companyId: '2', role: 'hr' });
+  assert.equal(pooledClient.query, queryRefAfterFirst);
+  assert.equal(pooledClient.release, releaseRefAfterFirst);
 });
 
 test('security_events remains append-only (no UPDATE, superadmin-only DELETE)', () => {

@@ -1299,17 +1299,29 @@ if (cluster.isPrimary && process.env.NODE_ENV === 'production') {
           const failures = envAudit.variables.filter(v => !v.valid).map(v => `${v.key} (${v.reason})`).join(', ');
           logger.warn(`Environment configuration issues detected at startup: ${failures}`, { pid: process.pid });
         }
+        if (shouldStartWorkers) {
+          require('./jobs/workers'); // Initialize BullMQ workers before readiness report
+        }
         const { printStartupDashboard } = require('./utils/startupDashboard');
-        const redisClient = require('./utils/redis');
-        await printStartupDashboard({
-          port: PORT,
-          processRole: cluster.isWorker ? 'primary-worker' : 'standalone-service',
-          workerId: cluster.worker?.id || 1,
-          isPrimaryWorker: true,
-          pool,
-          redisClient,
-          backgroundWorkersStarted: true,
-        });
+        const { redisClient } = require('./utils/redis');
+        if (redisClient && redisClient.status !== 'ready' && ['connecting', 'connect', 'wait'].includes(redisClient.status)) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 1500);
+            redisClient.once('ready', () => { clearTimeout(timer); resolve(); });
+            redisClient.once('error', () => { clearTimeout(timer); resolve(); });
+          });
+        }
+        await storage.run({ isWebRequest: false, bypassRls: true }, () =>
+          printStartupDashboard({
+            port: PORT,
+            processRole: cluster.isWorker ? 'primary-worker' : 'standalone-service',
+            workerId: cluster.worker?.id || 1,
+            isPrimaryWorker: true,
+            pool,
+            redisClient,
+            backgroundWorkersStarted: shouldStartWorkers,
+          })
+        );
       } catch (dashErr) {
         logger.warn('Failed to print startup dashboard:', { error: dashErr.message });
       }
@@ -1327,7 +1339,7 @@ if (cluster.isPrimary && process.env.NODE_ENV === 'production') {
     }
 
     if (shouldStartWorkers) {
-      require('./jobs/workers'); // Initialize BullMQ workers
+      // BullMQ workers already initialized prior to startup dashboard readiness check
 
       try {
         const { startDailyAttendanceProcessor } = require('./jobs/dailyAttendanceProcessor');

@@ -129,10 +129,20 @@ function getSql(text) {
   return typeof text === 'string' ? text.trim() : String(text?.text || '').trim();
 }
 
+const clientRlsState = new WeakMap();
+
 /** Run each checked-out client query in an explicit transaction. Explicit
  * BEGIN/COMMIT calls from existing services remain supported; standalone
  * queries retain normal autocommit behavior. RLS state is transaction-local. */
 function attachTransactionScopedRls(client, context) {
+  const existingState = clientRlsState.get(client);
+  if (existingState) {
+    existingState.context = context;
+    existingState.inTransaction = false;
+    existingState.checkoutTime = performance.now();
+    return client;
+  }
+
   const originalRawQuery = client.query.bind(client);
   const rawQuery = (text, values) => observePostgresQuery({
     text,
@@ -140,13 +150,18 @@ function attachTransactionScopedRls(client, context) {
     run: () => originalRawQuery(text, values),
   });
   const rawRelease = client.release.bind(client);
-  let inTransaction = false;
+  const state = {
+    context,
+    inTransaction: false,
+    checkoutTime: performance.now(),
+  };
+  clientRlsState.set(client, state);
 
   async function begin(beginSql = 'BEGIN') {
-    inTransaction = true;
+    state.inTransaction = true;
     try {
       const pBegin = rawQuery(beginSql);
-      const activeContext = storage.getStore() || context;
+      const activeContext = storage.getStore() || state.context;
       const { bypassRls, role, companyId, userId } = buildRlsConfig(activeContext);
       const safeRole = String(role || '').replace(/[^a-zA-Z0-9_-]/g, '');
       const setupStartedAt = performance.now();
@@ -166,7 +181,7 @@ function attachTransactionScopedRls(client, context) {
       return beginResult;
     } catch (error) {
       try { await rawQuery('ROLLBACK'); } catch (_) {}
-      inTransaction = false;
+      state.inTransaction = false;
       throw error;
     }
   }
@@ -176,41 +191,42 @@ function attachTransactionScopedRls(client, context) {
     const control = sql.match(CONTROL)?.[1]?.split(/\s+/)[0]?.toUpperCase();
 
     if (control === 'BEGIN' || control === 'START') {
-      if (inTransaction) return rawQuery(text, values);
+      if (state.inTransaction) return rawQuery(text, values);
       return begin(text);
     }
     if (control === 'COMMIT' || control === 'END') {
-      if (!inTransaction) return rawQuery(text, values);
+      if (!state.inTransaction) return rawQuery(text, values);
       try { return await rawQuery(text, values); }
-      finally { inTransaction = false; }
+      finally { state.inTransaction = false; }
     }
     if (control === 'ROLLBACK' || control === 'ABORT') {
-      if (!inTransaction) return rawQuery(text, values);
+      if (!state.inTransaction) return rawQuery(text, values);
       try { return await rawQuery(text, values); }
-      finally { inTransaction = false; }
+      finally { state.inTransaction = false; }
     }
 
-    const ownsTransaction = !inTransaction;
+    const ownsTransaction = !state.inTransaction;
     if (ownsTransaction) await begin();
     try {
       if (ownsTransaction) {
         const [result] = await Promise.all([rawQuery(text, values), rawQuery('COMMIT')]);
-        inTransaction = false;
+        state.inTransaction = false;
         return result;
       }
       return await rawQuery(text, values);
     } catch (error) {
-      if (ownsTransaction && inTransaction) {
+      if (ownsTransaction && state.inTransaction) {
         try { await rawQuery('ROLLBACK'); } catch (_) {}
-        inTransaction = false;
+        state.inTransaction = false;
       }
       throw error;
     }
   };
 
   client.release = function (error) {
-    if (!inTransaction) return rawRelease(error);
-    inTransaction = false;
+    recordDbStage('connection_hold_time', performance.now() - state.checkoutTime);
+    if (!state.inTransaction) return rawRelease(error);
+    state.inTransaction = false;
     rawQuery('ROLLBACK').then(
       () => rawRelease(error),
       () => rawRelease(error || new Error('Failed to rollback database transaction before release'))
@@ -226,14 +242,7 @@ pool.connect = async function () {
   const acquireStartedAt = performance.now();
   const client = await originalConnect();
   recordDbStage('pool_acquire', performance.now() - acquireStartedAt);
-  const checkoutTime = performance.now();
-  const wrappedClient = attachTransactionScopedRls(client, storage.getStore());
-  const rlsRelease = wrappedClient.release.bind(wrappedClient);
-  wrappedClient.release = function (err) {
-    recordDbStage('connection_hold_time', performance.now() - checkoutTime);
-    return rlsRelease(err);
-  };
-  return wrappedClient;
+  return attachTransactionScopedRls(client, storage.getStore());
 };
 
 // ─── Patch pool.query ─────────────────────────────────────────────────────────

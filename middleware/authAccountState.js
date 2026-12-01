@@ -123,7 +123,7 @@ async function verifyAccessAccountState({ pool, redisClient, userId, tokenIssued
     // Cache inactive status in Redis
     if (redisClient?.status === 'ready') {
       try {
-        await redisClient.set(`user_suspended:${userId}`, '1', { EX: ACCOUNT_STATE_CACHE_TTL });
+        await redisClient.set(`user_suspended:${userId}`, '1', 'EX', ACCOUNT_STATE_CACHE_TTL);
       } catch (_) {}
     }
     return { allowed: false, reason: 'user_inactive' };
@@ -132,7 +132,7 @@ async function verifyAccessAccountState({ pool, redisClient, userId, tokenIssued
   // Cache verified active status in Redis (TTL: 60s)
   if (redisClient?.status === 'ready') {
     try {
-      await redisClient.set(`user_active:${userId}`, '1', { EX: ACCOUNT_STATE_CACHE_TTL });
+      await redisClient.set(`user_active:${userId}`, '1', 'EX', ACCOUNT_STATE_CACHE_TTL);
     } catch (_) {}
   }
 

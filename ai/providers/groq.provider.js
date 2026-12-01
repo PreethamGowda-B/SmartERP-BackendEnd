@@ -3,6 +3,7 @@ const Groq = require("groq-sdk");
 const { groqConcurrencyLimiter } = require("../../utils/asyncLimiter");
 const { routeTask } = require("./model-registry");
 const { withOutboundOperation } = require('../../utils/outboundBandwidth');
+const { recordSuccess, recordFailure, isProviderAvailable } = require('./providerHealth');
 
 function sanitizeToolArgs(rawArgs) {
   let args = {};
@@ -108,6 +109,28 @@ class GroqProvider extends BaseAIProvider {
     }
   }
 
+  getCapabilities() {
+    return {
+      text: true,
+      structuredOutput: true,
+      toolUse: true,
+      vision: true,
+      streaming: true,
+      embeddings: false,
+    };
+  }
+
+  async healthCheck() {
+    return {
+      provider: 'groq',
+      configured: Boolean((process.env.GROQ_API_KEY || '').trim()),
+      healthy: isProviderAvailable('groq'),
+      defaultModel: this.defaultModel,
+      limiter: groqConcurrencyLimiter.stats,
+      capabilities: this.getCapabilities(),
+    };
+  }
+
   async generateCompletion({ messages, tools = [], temperature = 0.2, model = null, task = 'general' }) {
     return groqConcurrencyLimiter.run(async () => {
       // Clean up previous assistant messages in trajectory to strip raw pseudo-XML tags
@@ -149,12 +172,14 @@ class GroqProvider extends BaseAIProvider {
         }
 
         try {
+          const callStart = Date.now();
           const response = await withOutboundOperation(
             'groq',
             `completion_${task}`,
             () => this.client.chat.completions.create(payload),
             { responsibleModule: 'ai/providers/groq.provider', retryCount },
           );
+          recordSuccess('groq', Date.now() - callStart);
           const choice = response.choices[0];
           const message = choice.message;
 
@@ -242,9 +267,88 @@ class GroqProvider extends BaseAIProvider {
     // Keep only a provider error code for diagnostics; do not attach or return
     // request/configuration data that could contain sensitive information.
     if (lastError?.code) error.providerErrorCode = String(lastError.code).slice(0, 80);
+    recordFailure('groq', lastError?.code || 'AI_PROVIDER_UNAVAILABLE');
     throw error;
   });
 }
+
+  async *generateStream({ messages, tools = [], temperature = 0.2, model = null, task = 'general', signal = null }) {
+    const routedModel = routeTask({ task, modelOverride: model });
+    const selected = model || (task === 'general' && process.env.GROQ_MODEL ? this.defaultModel : routedModel.modelId);
+    const sanitizedMessages = messages.map((m) => {
+      if (m.role === "assistant" && typeof m.content === "string") {
+        return { ...m, content: m.content.replace(/<function=\w+\s*\{[\s\S]*?\}<\/function>/g, "").trim() };
+      }
+      return m;
+    });
+    const hasImageInput = containsImageInput(sanitizedMessages);
+    if (hasImageInput && task !== 'vision') {
+      const error = new Error('Image input must use the vision task route.');
+      error.code = 'AI_MODEL_CAPABILITY_MISMATCH';
+      error.statusCode = 400;
+      throw error;
+    }
+    validateImageInput(sanitizedMessages, routedModel);
+
+    // If tools are supplied, use buffered generateCompletion so tool calls & pseudo-XML are parsed cleanly
+    if (tools && tools.length > 0) {
+      const result = await this.generateCompletion({ messages: sanitizedMessages, tools, temperature, model: selected, task });
+      if (result.content) yield { type: 'token', delta: result.content };
+      if (result.toolCalls?.length) yield { type: 'tool_calls', toolCalls: result.toolCalls };
+      yield { type: 'done', ...result };
+      return;
+    }
+
+    const callStart = Date.now();
+    const stream = await groqConcurrencyLimiter.run(() =>
+      withOutboundOperation(
+        'groq',
+        `stream_${task}`,
+        () => this.client.chat.completions.create({
+          model: selected,
+          messages: sanitizedMessages,
+          temperature,
+          max_tokens: Number(process.env.GROQ_MAX_TOKENS || 2048),
+          stream: true,
+        }, signal ? { signal } : undefined),
+        { responsibleModule: 'ai/providers/groq.provider' },
+      )
+    );
+
+    let fullContent = '';
+    let finalUsage = {};
+    let resolvedModel = selected;
+
+    try {
+      for await (const chunk of stream) {
+        if (signal?.aborted) break;
+        if (chunk?.model) resolvedModel = chunk.model;
+        if (chunk?.x_groq?.usage) finalUsage = chunk.x_groq.usage;
+        if (chunk?.usage) finalUsage = chunk.usage;
+        const delta = chunk?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta.length > 0) {
+          fullContent += delta;
+          yield { type: 'token', delta };
+        }
+      }
+      recordSuccess('groq', Date.now() - callStart);
+      yield {
+        type: 'done',
+        content: fullContent,
+        toolCalls: [],
+        usage: finalUsage,
+        model: resolvedModel,
+        provider: 'groq',
+      };
+    } catch (err) {
+      recordFailure('groq', err?.code || 'stream_error');
+      const error = new Error('The AI provider stream was interrupted.');
+      error.code = 'AI_PROVIDER_UNAVAILABLE';
+      error.statusCode = 503;
+      if (err?.code) error.providerErrorCode = String(err.code).slice(0, 80);
+      throw error;
+    }
+  }
 }
 
 module.exports = GroqProvider;

@@ -7,7 +7,8 @@ const { loadPlan } = require('../middleware/planMiddleware');
 const { requireFeature } = require('../middleware/featureGuard');
 const { assertConversationOwner, getAuthenticatedIdentity } = require('../services/aiConversationPolicy');
 const { assertDocumentAction } = require('../services/aiDocumentAccessPolicy');
-const { prepareTextDocument, extractPlainText, chunkText } = require('../services/aiDocumentPipeline');
+const { prepareTextDocument, prepareDocumentAsync, extractPlainText, chunkText } = require('../services/aiDocumentPipeline');
+const { enqueueDocumentEmbeddingJob } = require('../services/aiDocumentQueue');
 const { createAiPersistenceRepository, canonicalHash } = require('../services/aiPersistence');
 const { aiPersistencePoliciesAreReady } = require('../services/aiPersistencePolicyReadiness');
 const { pool } = require('../db');
@@ -257,26 +258,28 @@ router.post('/documents', ...protectedRoute, (req, res, next) => {
   catch (error) { sendError(res, error); }
 }, enabled, parseDocumentUpload, handle(async (req, res) => {
   const who = identity(req);
-  if (!req.file) return res.status(400).json({ code: 'AI_DOCUMENT_FILE_REQUIRED', error: 'Upload a TXT or Markdown file.' });
+  if (!req.file) return res.status(400).json({ code: 'AI_DOCUMENT_FILE_REQUIRED', error: 'Upload a PDF, DOCX, TXT, or Markdown file.' });
   const idempotencyKey = String(req.get('Idempotency-Key') || '').trim();
   if (idempotencyKey.length < 8 || idempotencyKey.length > 128) return res.status(400).json({ code: 'AI_DOCUMENT_IDEMPOTENCY_KEY_REQUIRED', error: 'A valid Idempotency-Key header is required.' });
   const familyId = UUID_RE.test(String(req.body?.documentFamilyId || '')) ? req.body.documentFamilyId : null;
   const title = String(req.body?.title || req.file.originalname).slice(0, 255);
-  const prepared = prepareTextDocument({ buffer: req.file.buffer, fileName: req.file.originalname, mimeType: req.file.mimetype, companyId: who.companyId, uploadedBy: who.userId });
-  const extractedText = extractPlainText({ buffer: req.file.buffer, fileName: req.file.originalname, mimeType: req.file.mimetype });
+  const prepared = await prepareDocumentAsync({ buffer: req.file.buffer, fileName: req.file.originalname, mimeType: req.file.mimetype, companyId: who.companyId, uploadedBy: who.userId });
   const document = await repository.ingestDocument({
     ...who,
     title,
     fileName: prepared.fileName,
     mimeType: prepared.mimeType,
     contentHash: prepared.contentHash,
-    text: extractedText,
+    text: prepared.text,
     chunks: prepared.chunks,
     requestKey: idempotencyKey,
     familyId,
     retentionDays: req.aiRetention.documentDays,
     ingestFingerprint: canonicalHash({ contentHash: prepared.contentHash, title, fileName: prepared.fileName, mimeType: prepared.mimeType, familyId }),
   });
+  if (!document.replayed && document.id) {
+    enqueueDocumentEmbeddingJob({ companyId: who.companyId, documentId: document.id }).catch(() => {});
+  }
   res.status(document.replayed ? 200 : 201).json({ document });
 }));
 

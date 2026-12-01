@@ -48,12 +48,17 @@ class ReActEngine {
    * @param {string} [params.systemPromptOverride] - Optional pre-built system prompt
    * @returns {Promise<Object>} Structured AI response payload
    */
-  static async run({ userPrompt, history = [], context, systemPromptOverride = null, modelScope = 'general', toolsEnabled = true }) {
+  static async run({ userPrompt, history = [], context, systemPromptOverride = null, modelScope = 'general', toolsEnabled = true, onProgress = null }) {
     const startTime = Date.now();
-    const provider = ProviderFactory.getProvider();
+    const task = modelScope === 'general' ? 'general' : 'reasoning';
+    const provider = typeof ProviderFactory.getProviderForTask === 'function' && ProviderFactory.getProvider.name === 'getProvider'
+      ? ProviderFactory.getProviderForTask({ task, planTier: context?.planTier })
+      : ProviderFactory.getProvider();
     const systemPrompt = systemPromptOverride || ContextEngine.generateSystemPrompt(context, modelScope);
     const executionContext = { ...context, aiModelScope: modelScope };
     const availableTools = toolsEnabled ? pluginRegistry.getAvailableTools(executionContext) : [];
+
+    onProgress?.({ stage: 'understanding', label: 'Understanding request...' });
 
     // Build message trajectory
     const messages = [
@@ -81,6 +86,7 @@ class ReActEngine {
         tools: availableTools,
         temperature: 0.1,
         task: modelScope === 'general' ? 'general' : 'reasoning',
+        planTier: context?.planTier || null,
       });
       usedProvider = completion.provider || provider.name || null;
       usedModel = completion.model || null;
@@ -106,6 +112,7 @@ class ReActEngine {
 
       // If no tool calls requested, LLM has completed its reasoning
       if (!toolCalls || toolCalls.length === 0) {
+        onProgress?.({ stage: 'preparing', label: 'Preparing answer...' });
         let parsedPayload = null;
         try {
           const jsonMatch = content.match(/\{[\s\S]*\}/);
@@ -160,6 +167,7 @@ class ReActEngine {
       }
 
       // Execute requested tools in parallel
+      onProgress?.({ stage: 'running_tool', label: 'Running authorized ERP tool...' });
       messages.push({
         role: "assistant",
         content: content || "",

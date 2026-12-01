@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const zlib = require('zlib');
+const JSZip = require('jszip');
 const { assertDocumentAction } = require('./aiDocumentAccessPolicy');
 
 const MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
@@ -86,6 +88,144 @@ function prepareTextDocument({ buffer, fileName, mimeType, companyId, uploadedBy
     mimeType: String(mimeType || 'text/plain').slice(0, 120),
     contentHash,
     chunks: chunkText(content, chunkOptions),
+  };
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)));
+}
+
+async function extractDocxText(buffer) {
+  let zip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch {
+    throw documentError('AI_DOCUMENT_INVALID_FILE', 'The DOCX file could not be opened as a valid archive.');
+  }
+  const entryCount = Object.keys(zip.files || {}).length;
+  if (entryCount > 500) {
+    throw documentError('AI_DOCUMENT_TOO_LARGE', 'The DOCX archive exceeds the supported entry limit.');
+  }
+  const docXmlFile = zip.file('word/document.xml');
+  if (!docXmlFile) {
+    throw documentError('AI_DOCUMENT_EMPTY_TEXT', 'No readable document body was found in the DOCX file.');
+  }
+  const xmlBytes = await docXmlFile.async('uint8array');
+  if (xmlBytes.byteLength > 10 * 1024 * 1024) {
+    throw documentError('AI_DOCUMENT_TOO_LARGE', 'The decompressed DOCX content exceeds the 10 MB safety limit.');
+  }
+  const xml = new TextDecoder('utf-8', { fatal: false }).decode(xmlBytes);
+  const paragraphs = xml.split(/<\/w:p>/i);
+  const lines = [];
+  for (const para of paragraphs) {
+    const tokens = [];
+    const regex = /<w:t[^>]*>([\s\S]*?)<\/w:t>/gi;
+    let m;
+    while ((m = regex.exec(para)) !== null) {
+      tokens.push(decodeXmlEntities(m[1]));
+    }
+    const line = tokens.join('').trim();
+    if (line) lines.push(line);
+  }
+  const text = lines.join('\n\n').trim();
+  if (!text) throw documentError('AI_DOCUMENT_EMPTY_TEXT', 'No readable text was found in the DOCX file.');
+  return text;
+}
+
+function extractPdfOperators(rawSource) {
+  const parts = [];
+  const btRegex = /BT([\s\S]*?)ET/g;
+  let btMatch;
+  while ((btMatch = btRegex.exec(rawSource)) !== null) {
+    const block = btMatch[1];
+    const strRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g;
+    let sMatch;
+    while ((sMatch = strRegex.exec(block)) !== null) {
+      parts.push(sMatch[1].replace(/\\([()\\])/g, '$1').replace(/\\n/g, '\n'));
+    }
+    const arrRegex = /\[([\s\S]*?)\]\s*TJ/g;
+    let aMatch;
+    while ((aMatch = arrRegex.exec(block)) !== null) {
+      const inner = aMatch[1];
+      const itemRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+      let iMatch;
+      const row = [];
+      while ((iMatch = itemRegex.exec(inner)) !== null) {
+        row.push(iMatch[1].replace(/\\([()\\])/g, '$1'));
+      }
+      if (row.length) parts.push(row.join(''));
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function extractPdfText(buffer) {
+  const raw = buffer.toString('latin1');
+  if (!raw.startsWith('%PDF')) {
+    throw documentError('AI_DOCUMENT_INVALID_FILE', 'The uploaded file is not a valid PDF.');
+  }
+  const collected = [];
+  const uncompressed = extractPdfOperators(raw);
+  if (uncompressed) collected.push(uncompressed);
+
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let match;
+  let streamCount = 0;
+  while ((match = streamRegex.exec(raw)) !== null && streamCount < 200) {
+    streamCount += 1;
+    const rawStream = Buffer.from(match[1], 'latin1');
+    try {
+      const inflated = zlib.inflateSync(rawStream, { maxOutputLength: 5 * 1024 * 1024 }).toString('latin1');
+      const extracted = extractPdfOperators(inflated);
+      if (extracted) collected.push(extracted);
+    } catch {
+      // Non-FlateDecode, oversized, or image stream — skip safely
+    }
+  }
+
+  const text = collected.join('\n\n').trim();
+  if (!text) {
+    throw documentError('AI_DOCUMENT_EMPTY_TEXT', 'No selectable text was found in this PDF. Scanned PDFs require image OCR upload.');
+  }
+  return text;
+}
+
+async function extractDocumentText({ buffer, fileName, mimeType, maxBytes = MAX_DOCUMENT_BYTES }) {
+  if (!Buffer.isBuffer(buffer)) throw documentError('AI_DOCUMENT_INVALID_FILE', 'A file buffer is required.');
+  if (buffer.length === 0) throw documentError('AI_DOCUMENT_EMPTY_FILE', 'The uploaded file is empty.');
+  if (buffer.length > maxBytes) throw documentError('AI_DOCUMENT_TOO_LARGE', 'The document exceeds the supported size limit.');
+
+  const extension = String(fileName || '').toLowerCase().match(/\.[a-z0-9]+$/)?.[0] || '';
+  if (SUPPORTED_TEXT_TYPES.has(extension)) {
+    return extractPlainText({ buffer, fileName, mimeType, maxBytes });
+  }
+  if (extension === '.docx') {
+    return extractDocxText(buffer);
+  }
+  if (extension === '.pdf') {
+    return extractPdfText(buffer);
+  }
+  throw documentError('AI_DOCUMENT_FORMAT_UNAVAILABLE', 'Supported document formats are PDF, DOCX, TXT, and Markdown.');
+}
+
+async function prepareDocumentAsync({ buffer, fileName, mimeType, companyId, uploadedBy, chunkOptions }) {
+  if (!companyId || !uploadedBy) throw documentError('AI_DOCUMENT_AUTH_CONTEXT_REQUIRED', 'Authenticated company and uploader context are required.', 401);
+  const text = await extractDocumentText({ buffer, fileName, mimeType });
+  const contentHash = crypto.createHash('sha256').update(buffer).digest('hex');
+  return {
+    companyId: String(companyId),
+    uploadedBy: String(uploadedBy),
+    fileName: String(fileName || 'document').slice(0, 255),
+    mimeType: String(mimeType || 'application/octet-stream').slice(0, 120),
+    contentHash,
+    text,
+    chunks: chunkText(text, chunkOptions),
   };
 }
 
@@ -226,7 +366,9 @@ module.exports = {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_CHUNK_OVERLAP,
   extractPlainText,
+  extractDocumentText,
   prepareTextDocument,
+  prepareDocumentAsync,
   chunkText,
   cosineSimilarity,
   searchHybrid,

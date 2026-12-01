@@ -180,6 +180,15 @@ if (redisConnection) {
     });
   }
 
+  // AI Document Embedding Worker
+  try {
+    const { startAiDocumentWorker } = require('../services/aiDocumentQueue');
+    const aiDocWorker = startAiDocumentWorker();
+    if (aiDocWorker) backgroundWorkers.push(aiDocWorker);
+  } catch (err) {
+    logger.warn('AI document worker failed to initialize', { error: err?.message });
+  }
+
   logger.info('Redis Workers Initialized (Notifications, Audit, Webhook Retry, & Security AI)', { pid: process.pid });
 } else {
   logger.warn('No Redis connection - Background Workers not started.', { pid: process.pid });

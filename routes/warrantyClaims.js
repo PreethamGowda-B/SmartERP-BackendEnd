@@ -33,14 +33,14 @@ function createWarrantyClaimsReadHandler(query = (...args) => pool.query(...args
     }
 
     const sql = role === 'super_admin'
-      ? `SELECT w.*, COALESCE(w.spare_part_name, w.part_name) as spare_part_name,
-                COALESCE(w.supplier_name, w.vendor_name) as supplier_name,
+      ? `SELECT w.*, COALESCE(NULLIF(to_jsonb(w)->>'spare_part_name', ''), w.part_name) as spare_part_name,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_name', ''), w.vendor_name) as supplier_name,
                 m.machine_name, m.serial_number as machine_sn
          FROM warranty_claims w
          LEFT JOIN customer_machines m ON w.machine_id::text = m.id::text AND w.company_id::text = m.company_id::text
          ORDER BY w.created_at DESC`
-      : `SELECT w.*, COALESCE(w.spare_part_name, w.part_name) as spare_part_name,
-                COALESCE(w.supplier_name, w.vendor_name) as supplier_name,
+      : `SELECT w.*, COALESCE(NULLIF(to_jsonb(w)->>'spare_part_name', ''), w.part_name) as spare_part_name,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_name', ''), w.vendor_name) as supplier_name,
                 m.machine_name, m.serial_number as machine_sn
          FROM warranty_claims w
          LEFT JOIN customer_machines m ON w.machine_id::text = m.id::text AND w.company_id::text = m.company_id::text

@@ -136,3 +136,23 @@ test('security_events remains append-only (no UPDATE, superadmin-only DELETE)', 
   assert.match(mig051, /sec_events_delete_superadmin_only[\s\S]*?FOR DELETE[\s\S]*?smarterp_superadmin/i);
   assert.match(mig051, /sec_events_insert_scoped[\s\S]*?FOR INSERT[\s\S]*?smarterp_superadmin/i);
 });
+
+test('/google/callback and /login preserve bypassRls=true for refresh_tokens across async callbacks', () => {
+  const authSource = fs.readFileSync(path.join(__dirname, '../routes/auth.js'), 'utf8');
+  assert.match(
+    authSource,
+    /router\.get\('\/google\/callback'[\s\S]*?passport\.authenticate\('google',\s*\{\s*session:\s*false\s*\},\s*async\s*\(err,\s*user\)\s*=>\s*\{\s*return storage\.run\(\{\s*isWebRequest:\s*true,\s*bypassRls:\s*true\s*\},\s*async\s*\(\)\s*=>/,
+  );
+  assert.match(
+    authSource,
+    /storage\.run\(\{\s*isWebRequest:\s*true,\s*bypassRls:\s*true\s*\},\s*async\s*\(\)\s*=>\s*\{[\s\S]*?UPDATE refresh_tokens SET revoked = TRUE[\s\S]*?INSERT INTO refresh_tokens/,
+  );
+});
+
+test('Migration 055 scopes companies_tenant_isolation by companies.id (not company_id code)', () => {
+  const mig055 = fs.readFileSync(path.join(__dirname, '../migrations/055_fix_companies_rls_id_match.sql'), 'utf8');
+  const sqlOnly = mig055.replace(/--.*$/gm, '');
+  assert.match(sqlOnly, /DROP POLICY IF EXISTS companies_tenant_isolation ON public\.companies;/);
+  assert.match(sqlOnly, /CREATE POLICY companies_tenant_isolation ON public\.companies[\s\S]*?id IS NOT NULL[\s\S]*?id::text = NULLIF\(current_setting\('app\.current_company_id', true\), ''\)/);
+  assert.doesNotMatch(sqlOnly, /company_id::text\s*=/);
+});

@@ -361,20 +361,21 @@ router.get('/google', (req, res, next) => {
 // ─── Google Callback (unified) ────────────────────────────────────────────────
 router.get('/google/callback', (req, res, next) => {
   passport.authenticate('google', { session: false }, async (err, user) => {
-    // Parse verified state so we know which portal to redirect failures to
-    const stateData = parseAndVerifyOAuthState(req.query.state);
-    const CUSTOMER_PORTAL = process.env.CUSTOMER_PORTAL_ORIGIN || 'http://localhost:3001';
-    const FRONTEND = process.env.FRONTEND_ORIGIN || 'https://www.prozync.in';
+    return storage.run({ isWebRequest: true, bypassRls: true }, async () => {
+      // Parse verified state so we know which portal to redirect failures to
+      const stateData = parseAndVerifyOAuthState(req.query.state);
+      const CUSTOMER_PORTAL = process.env.CUSTOMER_PORTAL_ORIGIN || 'http://localhost:3001';
+      const FRONTEND = process.env.FRONTEND_ORIGIN || 'https://www.prozync.in';
 
-    if (err || !user) {
-      console.error('Google OAuth error:', err && err.message);
-      const errorCode = err?.code || 'oauth_failed';
-      return res.redirect(stateData.type === 'customer'
-        ? `${CUSTOMER_PORTAL}/login?error=${errorCode}`
-        : `${FRONTEND}/auth/login?error=${errorCode}`);
-    }
+      if (err || !user) {
+        console.error('Google OAuth error:', err && err.message);
+        const errorCode = err?.code || 'oauth_failed';
+        return res.redirect(stateData.type === 'customer'
+          ? `${CUSTOMER_PORTAL}/login?error=${errorCode}`
+          : `${FRONTEND}/auth/login?error=${errorCode}`);
+      }
 
-    try {
+      try {
       // ── Customer callback ──────────────────────────────────────────────────
       if (user._isCustomer) {
         if (user._emailConflict) {
@@ -474,10 +475,11 @@ router.get('/google/callback', (req, res, next) => {
         { expiresIn: '60s' }
       );
       return res.redirect(`${callbackFrontend}/auth/callback?code=${exchangeToken}`);
-    } catch (err) {
-      console.error('Google Auth Error:', err);
-      return res.redirect(`${FRONTEND}/auth/login?error=auth_failed`);
-    }
+      } catch (err) {
+        console.error('Google Auth Error:', err);
+        return res.redirect(`${FRONTEND}/auth/login?error=auth_failed`);
+      }
+    });
   })(req, res, next);
 });
 
@@ -1351,19 +1353,20 @@ router.post("/login", async (req, res) => {
       { expiresIn: REFRESH_EXPIRY }
     );
 
-    // Revoke all previous refresh tokens for this user on new login
-    // Prevents stolen old tokens from remaining valid for 30 days
-    await pool.query(
-      `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1::uuid AND revoked = FALSE`,
-      [user.id]
-    );
+    // Revoke all previous refresh tokens and save new token under explicit BYPASSRLS scope
+    await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
+      await pool.query(
+        `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1::uuid AND revoked = FALSE`,
+        [user.id]
+      );
 
-    // Save Refresh Token to DB (Hashed at rest) with rolling last_activity_at
-    await pool.query(
-      `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
-       VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)`,
-      [user.id, hashToken(refreshToken), tokenFamily, req.headers["user-agent"], req.ip]
-    );
+      // Save Refresh Token to DB (Hashed at rest) with rolling last_activity_at
+      await pool.query(
+        `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
+         VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)`,
+        [user.id, hashToken(refreshToken), tokenFamily, req.headers["user-agent"], req.ip]
+      );
+    });
 
     // Set Cookies based on role
     const isSuperAdmin = user.role === 'super_admin';

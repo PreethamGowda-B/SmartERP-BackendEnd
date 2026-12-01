@@ -16,7 +16,7 @@ const { authenticateToken } = require('../middleware/authMiddleware');
 const { loadPlan } = require('../middleware/planMiddleware');
 const { requireFeature } = require('../middleware/featureGuard');
 const { storage } = require('../middleware/als');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 // ─── POST /api/location/update ────────────────────────────────────────────────
 // Employee pushes GPS. Subscription entitlement is enforced before storing or

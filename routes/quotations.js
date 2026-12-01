@@ -56,6 +56,10 @@ router.get('/', authenticateToken, async (req, res) => {
 // ─── POST /api/quotations (Create Service Quotation/Estimate) ──────────────
 router.post('/', authenticateToken, async (req, res) => {
   try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can create quotations' });
+    }
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) {
       return res.status(401).json({ message: 'Unauthorized: Missing company context.' });
@@ -64,6 +68,23 @@ router.post('/', authenticateToken, async (req, res) => {
 
     if (!customer_id || !title) {
       return res.status(400).json({ message: 'customer_id and title are required' });
+    }
+
+    const custCheck = await pool.query(
+      'SELECT id FROM customers WHERE id::text = $1::text AND company_id::text = $2::text',
+      [String(customer_id), String(companyId)]
+    );
+    if (custCheck.rows.length === 0) {
+      return res.status(400).json({ message: 'Customer not found in your company' });
+    }
+    if (machine_id) {
+      const machineCheck = await pool.query(
+        'SELECT id FROM customer_machines WHERE id::text = $1::text AND company_id::text = $2::text',
+        [String(machine_id), String(companyId)]
+      );
+      if (machineCheck.rows.length === 0) {
+        return res.status(400).json({ message: 'Machine not found in your company' });
+      }
     }
 
     const qNumber = `QT-${Date.now().toString().slice(-6)}`;
@@ -87,6 +108,10 @@ router.post('/', authenticateToken, async (req, res) => {
 // ─── POST /api/quotations/:id/revise (Create Revised Version V2, V3) ───────
 router.post('/:id/revise', authenticateToken, async (req, res) => {
   try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can revise quotations' });
+    }
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId && req.user.role !== 'super_admin') {
       return res.status(401).json({ message: 'Unauthorized: Missing company context.' });
@@ -143,6 +168,10 @@ router.post('/:id/revise', authenticateToken, async (req, res) => {
 // ─── POST /api/quotations/:id/approve (Approve & Convert to Job) ────────────
 router.post('/:id/approve', authenticateToken, loadPlan, checkJobPlanLimitForQuotation, async (req, res) => {
   try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can approve quotations' });
+    }
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId && req.user.role !== 'super_admin') {
       return res.status(401).json({ message: 'Unauthorized: Missing company context.' });

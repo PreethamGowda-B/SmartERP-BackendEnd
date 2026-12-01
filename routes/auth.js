@@ -2098,8 +2098,8 @@ router.post("/set-cookie", async (req, res) => {
     try {
       refreshPayload = jwt.verify(refreshToken, REFRESH_SECRET);
     } catch (rtErr) {
-      if (REFRESH_SECRET_OLD) {
-        refreshPayload = jwt.verify(refreshToken, REFRESH_SECRET_OLD);
+      if (process.env.JWT_REFRESH_SECRET_OLD) {
+        refreshPayload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET_OLD);
       } else {
         throw rtErr;
       }
@@ -2111,6 +2111,15 @@ router.post("/set-cookie", async (req, res) => {
       return res.status(401).json({ message: "Token pair mismatch" });
     }
 
+    const userRes = await pool.query(
+      "SELECT id, role, is_active, COALESCE(NULLIF(to_jsonb(u)->>'status', ''), 'active') AS status FROM users u WHERE id = $1 LIMIT 1",
+      [accessUserId]
+    );
+    const dbUser = userRes.rows[0];
+    if (!isUserAccountActive(dbUser)) {
+      return res.status(403).json({ message: "Account is inactive or suspended" });
+    }
+
     const cookieOpts = {
       httpOnly: true,
       sameSite: "none",
@@ -2118,8 +2127,9 @@ router.post("/set-cookie", async (req, res) => {
       path: "/",
     };
 
-    res.cookie("access_token", accessToken, { ...cookieOpts, maxAge: 24 * 60 * 60 * 1000 });
-    res.cookie("refresh_token", refreshToken, { ...cookieOpts, maxAge: 7 * 24 * 60 * 60 * 1000 });
+    const isSuperAdmin = dbUser.role === "super_admin";
+    res.cookie(isSuperAdmin ? COOKIE_ACCESS_ADMIN : COOKIE_ACCESS_USER, accessToken, { ...cookieOpts, maxAge: ACCESS_MAX_AGE });
+    res.cookie(isSuperAdmin ? COOKIE_REFRESH_ADMIN : COOKIE_REFRESH_USER, refreshToken, { ...cookieOpts, maxAge: REFRESH_MAX_AGE });
 
     console.log("✅ Cookies set via /set-cookie exchange");
     res.json({ ok: true });

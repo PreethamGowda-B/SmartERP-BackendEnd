@@ -524,6 +524,9 @@ router.post(
         // Single scope execution
         const scope = resolvedScopes[0] || "general";
         const systemPrompt = systemPromptWithDocuments(ContextEngine.generateSystemPrompt(context, scope));
+        const imageDataUrl = typeof req.body?.imageDataUrl === 'string' && req.body.imageDataUrl.startsWith('data:image/')
+          ? req.body.imageDataUrl
+          : null;
 
         finalResult = await ReActEngine.run({
           userPrompt: cleanMessage,
@@ -532,6 +535,7 @@ router.post(
           systemPromptOverride: systemPrompt,
           modelScope: scope,
           toolsEnabled: !includeAuthorizedDocuments,
+          imageDataUrl,
         });
 
         finalResult.autoSelectedModel = autoSelectedModel;
@@ -903,6 +907,9 @@ router.post(
 
       const scope = resolvedScopes[0] || "general";
       const systemPrompt = systemPromptWithDocuments(ContextEngine.generateSystemPrompt(context, scope));
+      const imageDataUrl = typeof req.body?.imageDataUrl === 'string' && req.body.imageDataUrl.startsWith('data:image/')
+        ? req.body.imageDataUrl
+        : null;
 
       const finalResult = await ReActEngine.run({
         userPrompt: cleanMessage,
@@ -911,6 +918,7 @@ router.post(
         systemPromptOverride: systemPrompt,
         modelScope: scope,
         toolsEnabled: !includeAuthorizedDocuments,
+        imageDataUrl,
         onProgress: (ev) => writeSse('status', ev),
       });
 

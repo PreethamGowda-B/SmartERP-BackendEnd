@@ -3,6 +3,7 @@ const router = express.Router();
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
 const { loadPlan, checkPlanLimit } = require('../middleware/planMiddleware');
+const { createNotification, createNotificationForOwners } = require('../utils/notificationHelpers');
 
 // Create inventory item
 router.post('/items', authenticateToken, loadPlan, checkPlanLimit('inventory'), async (req, res) => {
@@ -42,6 +43,10 @@ router.get('/items', authenticateToken, async (req, res) => {
 router.put('/items/:id', authenticateToken, async (req, res) => {
   const { id } = req.params;
   const companyId = req.user.companyId;
+  if (!companyId) return res.status(400).json({ message: 'No company associated with your account' });
+  if (req.user.role !== 'owner' && req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Only owners or admins can update inventory' });
+  }
   const { sku, name, description, quantity, unit, location, reorder_threshold, image_url } = req.body;
   try {
     const result = await pool.query(
@@ -62,6 +67,10 @@ router.put('/items/:id', authenticateToken, async (req, res) => {
 router.delete('/items/:id', authenticateToken, async (req, res) => {
   const { id } = req.params;
   const companyId = req.user.companyId;
+  if (!companyId) return res.status(400).json({ message: 'No company associated with your account' });
+  if (req.user.role !== 'owner' && req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Only owners or admins can delete inventory' });
+  }
   try {
     const result = await pool.query('DELETE FROM inventory_items WHERE id = $1 AND company_id = $2 RETURNING *', [id, companyId]);
     if (result.rows.length === 0) {
@@ -116,19 +125,35 @@ router.post('/requests', authenticateToken, loadPlan, async (req, res) => {
       [requestNumber || null, req.user.userId, companyId || null]
     );
     const requestId = result.rows[0].id;
-    for (const it of items || []) {
-      await pool.query('INSERT INTO material_request_items (request_id, inventory_item_id, name, quantity, unit) VALUES ($1,$2,$3,$4,$5)', [requestId, it.inventory_item_id || null, it.name || null, it.quantity, it.unit || null]);
+    const requestItems = Array.isArray(items) ? items : [];
+    if (requestItems.length > 0) {
+      const itemIds = requestItems.map(it => it.inventory_item_id || null);
+      const itemNames = requestItems.map(it => it.name || null);
+      const itemQuantities = requestItems.map(it => it.quantity);
+      const itemUnits = requestItems.map(it => it.unit || null);
+      await pool.query(
+        `INSERT INTO material_request_items (request_id, inventory_item_id, name, quantity, unit)
+         SELECT $1, u.inventory_item_id, u.name, u.quantity, u.unit
+         FROM UNNEST($2::int[], $3::text[], $4::numeric[], $5::text[]) AS u(inventory_item_id, name, quantity, unit)`,
+        [requestId, itemIds, itemNames, itemQuantities, itemUnits]
+      );
     }
-    // Notify owners/admins about the new request
-    try {
-      const owners = await pool.query("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'")
-      for (const o of owners.rows) {
-        await pool.query('INSERT INTO notifications (user_id, title, message) VALUES ($1,$2,$3)', [o.id, 'New Material Request', `User ${req.user.userId} created a new material request (#${requestId}).`])
-      }
-    } catch (nerr) {
-      console.warn('Failed to create owner notifications for new material request', nerr)
-    }
+
     res.json({ id: requestId });
+
+    // Notify company owners/admins asynchronously after returning HTTP response
+    if (companyId) {
+      setImmediate(() => {
+        createNotificationForOwners({
+          company_id: companyId,
+          type: 'material_request',
+          title: 'New Material Request',
+          message: `User ${req.user.userId} created a new material request (#${requestId}).`,
+          data: { requestId, url: '/owner/inventory' },
+          idempotency_key: `material_request:${companyId}:${requestId}`
+        }).catch(nerr => console.warn('Failed to create owner notifications for new material request', nerr));
+      });
+    }
   } catch (err) {
     console.error('Error creating material request', err);
     res.status(500).json({ message: 'Server error' });
@@ -181,28 +206,39 @@ router.put('/requests/:id', authenticateToken, async (req, res) => {
     const requesterId = reqCheck.rows[0].requested_by;
 
     if (action === 'approve') {
-      await pool.query('UPDATE material_requests SET status = $1, approved_by = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4', ['approved', req.user.userId, id, companyId])
-      // notify requester
-      try {
-        if (requesterId) {
-          await pool.query('INSERT INTO notifications (user_id, title, message) VALUES ($1,$2,$3)', [requesterId, 'Material Request Approved', `Your material request #${id} has been approved.`])
-        }
-      } catch (nerr) {
-        console.warn('Failed to notify requester about approval', nerr)
+      await pool.query('UPDATE material_requests SET status = $1, approved_by = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4', ['approved', req.user.userId, id, companyId]);
+      res.json({ ok: true });
+      if (requesterId) {
+        setImmediate(() => {
+          createNotification({
+            user_id: requesterId,
+            company_id: companyId,
+            type: 'material_request_approved',
+            title: 'Material Request Approved',
+            message: `Your material request #${id} has been approved.`,
+            data: { requestId: id, url: '/employee/requests' }
+          }).catch(nerr => console.warn('Failed to notify requester about approval', nerr));
+        });
       }
-      return res.json({ ok: true })
+      return;
     }
 
     if (action === 'reject') {
-      await pool.query('UPDATE material_requests SET status = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3', ['rejected', id, companyId])
-      try {
-        if (requesterId) {
-          await pool.query('INSERT INTO notifications (user_id, title, message) VALUES ($1,$2,$3)', [requesterId, 'Material Request Rejected', `Your material request #${id} has been rejected.`])
-        }
-      } catch (nerr) {
-        console.warn('Failed to notify requester about rejection', nerr)
+      await pool.query('UPDATE material_requests SET status = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3', ['rejected', id, companyId]);
+      res.json({ ok: true });
+      if (requesterId) {
+        setImmediate(() => {
+          createNotification({
+            user_id: requesterId,
+            company_id: companyId,
+            type: 'material_request_rejected',
+            title: 'Material Request Rejected',
+            message: `Your material request #${id} has been rejected.`,
+            data: { requestId: id, url: '/employee/requests' }
+          }).catch(nerr => console.warn('Failed to notify requester about rejection', nerr));
+        });
       }
-      return res.json({ ok: true })
+      return;
     }
 
     res.status(400).json({ message: 'Invalid action' })

@@ -132,6 +132,27 @@ async function reserveCredits({
       );
     }
 
+    // Check company-wide daily limit if configured (IST day boundary)
+    if (bal.daily_limit) {
+      const companyDayRes = await client.query(
+        `SELECT COALESCE(SUM(credits_delta), 0)::int AS used_today
+           FROM public.ai_credit_ledger
+          WHERE company_id = $1 AND status <> 'refunded'
+            AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')`,
+        [String(companyId)]
+      );
+      if ((companyDayRes.rows[0]?.used_today || 0) + cost > Number(bal.daily_limit)) {
+        await client.query('ROLLBACK');
+        return {
+          reserved: false,
+          code: 'AI_COMPANY_DAILY_LIMIT_REACHED',
+          message: 'Company daily AI credit limit reached. Please try again tomorrow.',
+          creditsRemaining: Math.max(0, currentAllocation - creditsUsed),
+          monthlyAllocation: currentAllocation,
+        };
+      }
+    }
+
     // Check per-user daily limit if configured (IST day boundary)
     if (bal.per_user_daily_limit) {
       const userDayRes = await client.query(

@@ -20,7 +20,7 @@ const whatsappService = require('../services/whatsappService');
 const emailService = require('../services/emailNotificationService');
 const { createCustomerPortalNotification } = require('../utils/notificationHelpers');
 const GstReconciliationService = require('../services/gstReconciliationService');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 // Middleware to extract tenant context
 const authenticate = authMiddleware.authenticateToken || authMiddleware;
@@ -48,6 +48,22 @@ function generateInvoiceToken(invoiceId, companyId, expiresIn = '30d') {
   );
 }
 
+function verifyAnyInvoiceToken(token) {
+  const secrets = [
+    process.env.JWT_SECRET,
+    process.env.CUSTOMER_JWT_SECRET,
+    process.env.JWT_SECRET_OLD,
+  ].filter(Boolean);
+  for (const secret of secrets) {
+    try {
+      return jwt.verify(token, secret);
+    } catch {
+      // try next secret
+    }
+  }
+  return null;
+}
+
 /**
  * Verifies access to invoice PDF via session or signed token.
  */
@@ -57,8 +73,8 @@ function verifyInvoiceAccess(req, invoice) {
     req.cookies?.access_token || req.cookies?.user_access_token || req.cookies?.customer_access_token || req.cookies?.superadmin_access_token;
 
   if (token) {
-    try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = verifyAnyInvoiceToken(token);
+    if (decoded) {
       if (decoded.type === 'invoice_pdf' && decoded.invoiceId === invoice.id) {
         return String(decoded.companyId || decoded.company_id || '') === String(invoice.company_id);
       }
@@ -75,8 +91,6 @@ function verifyInvoiceAccess(req, invoice) {
       if (invoice.customer_id && tokenCustomerId && String(tokenCustomerId) === String(invoice.customer_id)) {
         return true;
       }
-    } catch (e) {
-      // Invalid or expired token
     }
   }
 
@@ -112,7 +126,8 @@ function setInvoiceTenantContext(req, res, next) {
   if (!token) return next();
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = verifyAnyInvoiceToken(token);
+    if (!decoded) return next();
     const companyId = decoded.companyId || decoded.company_id;
     const userId = decoded.customerId || decoded.customer_id || decoded.id || decoded.userId;
     req.invoiceAccessCompanyId = companyId;
@@ -136,8 +151,10 @@ function setInvoiceTenantContext(req, res, next) {
 router.get('/', authenticate, requireFinanceReadAccess, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
-    const { status, limit = 50, page = 1 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const { status } = req.query;
+    const safeLimit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const safePage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const offset = (safePage - 1) * safeLimit;
 
     let query = `
       SELECT i.*, j.title AS job_title
@@ -153,7 +170,7 @@ router.get('/', authenticate, requireFinanceReadAccess, async (req, res) => {
     }
 
     query += ` ORDER BY i.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
-    params.push(parseInt(limit), offset);
+    params.push(safeLimit, offset);
 
     const result = await pool.query(query, params);
     return res.json({ success: true, invoices: result.rows });

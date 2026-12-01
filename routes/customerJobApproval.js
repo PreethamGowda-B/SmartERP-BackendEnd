@@ -30,7 +30,7 @@ const { createNotificationForOwners, createCustomerPortalNotification } = requir
 const auditService = require('../services/auditService');
 const slaService = require('../services/slaService');
 const errorLogger = require('../utils/errorLogger');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

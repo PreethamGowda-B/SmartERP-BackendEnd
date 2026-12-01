@@ -1,6 +1,6 @@
 const EventEmitter = require('events');
 const { pool } = require('../db');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 class SmartERPEventBus extends EventEmitter {}
 

@@ -69,6 +69,10 @@ router.post('/', authenticateToken, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) return res.status(403).json({ message: 'No company associated with this account' });
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can register machines' });
+    }
     const {
       customer_id,
       plant_id,
@@ -92,7 +96,15 @@ router.post('/', authenticateToken, async (req, res) => {
     } = req.body;
 
     let effectiveCustomerId = customer_id;
-    if (!effectiveCustomerId) {
+    if (effectiveCustomerId) {
+      const custOwnerCheck = await pool.query(
+        'SELECT id FROM customers WHERE id::text = $1::text AND company_id::text = $2::text',
+        [String(effectiveCustomerId), String(companyId)]
+      );
+      if (custOwnerCheck.rows.length === 0) {
+        return res.status(400).json({ message: 'Customer not found in your company' });
+      }
+    } else {
       const custRes = await pool.query('SELECT id FROM customers WHERE company_id::text = $1::text ORDER BY created_at ASC LIMIT 1', [String(companyId)]).catch(() => ({ rows: [] }));
       if (custRes.rows.length > 0) {
         effectiveCustomerId = custRes.rows[0].id;
@@ -218,10 +230,19 @@ router.get('/:id', authenticateToken, async (req, res) => {
 // ─── GET /api/machines/:id/timeline (Fetch machine 17-step timeline) ─────────
 router.get('/:id/timeline', authenticateToken, async (req, res) => {
   try {
+    const companyId = req.user.companyId || req.user.company_id;
+    if (!companyId) return res.status(403).json({ message: 'No company associated with this account' });
     const { id } = req.params;
+    const machineCheck = await pool.query(
+      'SELECT id FROM customer_machines WHERE id::text = $1::text AND company_id::text = $2::text',
+      [id, String(companyId)]
+    );
+    if (machineCheck.rows.length === 0) {
+      return res.status(404).json({ message: 'Machine not found' });
+    }
     const result = await pool.query(
-      `SELECT * FROM machine_timeline_events WHERE machine_id::text = $1::text ORDER BY created_at DESC LIMIT 50`,
-      [id]
+      `SELECT * FROM machine_timeline_events WHERE machine_id::text = $1::text AND company_id::text = $2::text ORDER BY created_at DESC LIMIT 50`,
+      [id, String(companyId)]
     );
     res.json({ success: true, timeline: result.rows });
   } catch (err) {
@@ -235,11 +256,23 @@ router.post('/:id/subcomponents', authenticateToken, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) return res.status(403).json({ message: 'No company associated with this account' });
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can add machine subcomponents' });
+    }
     const { id } = req.params;
     const { component_type, name, make_model, serial_number, specs } = req.body;
 
     if (!component_type || !name) {
       return res.status(400).json({ message: 'component_type and name are required' });
+    }
+
+    const machineCheck = await pool.query(
+      'SELECT id FROM customer_machines WHERE id::text = $1::text AND company_id::text = $2::text',
+      [id, String(companyId)]
+    );
+    if (machineCheck.rows.length === 0) {
+      return res.status(404).json({ message: 'Machine not found' });
     }
 
     const result = await pool.query(

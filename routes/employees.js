@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const logger = require("../utils/logger");
 const bcrypt = require('bcrypt');
@@ -112,8 +113,8 @@ router.post('/', authenticateToken, loadPlan, checkPlanLimit('employee'), [
   if (!email) return res.status(400).json({ message: 'Email is required' });
   if (!name) return res.status(400).json({ message: 'Name is required' });
 
-  // Auto-generate a secure default password if not provided
-  const pwd = password || 'Employee@123';
+  // Auto-generate a cryptographically secure random password if not provided
+  const pwd = password || crypto.randomBytes(18).toString('base64url');
 
   try {
     // Check for duplicate email
@@ -205,6 +206,12 @@ router.patch('/:id', authenticateToken, [
       return res.status(403).json({ message: 'Access denied: employee does not belong to your company' });
     }
 
+    const canChangeRole = role === 'owner' || role === 'admin';
+    const isChangingRole = newRole !== undefined && newRole !== target.rows[0].role;
+    if (isChangingRole && !canChangeRole) {
+      return res.status(403).json({ message: 'Only owners or admins can change user roles' });
+    }
+
     // Build update query dynamically based on provided fields
     const updates = [];
     const values = [];
@@ -228,7 +235,7 @@ router.patch('/:id', authenticateToken, [
       paramIndex++;
     }
 
-    if (updates.length === 0 && newRole === undefined) {
+    if (updates.length === 0 && !isChangingRole) {
       return res.status(400).json({ message: 'No fields to update' });
     }
 
@@ -237,18 +244,21 @@ router.patch('/:id', authenticateToken, [
     try {
       await client.query('BEGIN');
 
-      // 1. Update users table if role is provided
-      if (newRole !== undefined) {
-        await client.query('UPDATE users SET role = $1 WHERE id = $2', [newRole, employeeId]);
+      // 1. Update users table if role is changing (owner/admin only)
+      if (isChangingRole && canChangeRole) {
+        await client.query(
+          'UPDATE users SET role = $1 WHERE id = $2 AND company_id = $3',
+          [newRole, employeeId, companyId]
+        );
       }
 
       // 2. Update employee_profiles if profile fields are provided
       if (updates.length > 0) {
-        values.push(employeeId);
+        values.push(employeeId, companyId);
         const updateProfileQuery = `
           UPDATE employee_profiles 
           SET ${updates.join(', ')}
-          WHERE user_id = $${paramIndex}
+          WHERE user_id = $${paramIndex} AND company_id = $${paramIndex + 1}
         `;
         await client.query(updateProfileQuery, values);
       }
@@ -338,23 +348,39 @@ router.get('/:id/performance', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const companyId = req.user.companyId;
+    const requesterId = req.user.userId || req.user.id;
+    const isPrivileged = ['owner', 'admin', 'hr', 'super_admin'].includes(req.user.role);
+
+    if (!isPrivileged && String(requesterId) !== String(id)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const empCheck = await pool.query(
+      'SELECT id FROM users WHERE id = $1 AND company_id = $2',
+      [id, companyId]
+    );
+    if (empCheck.rows.length === 0) {
+      return res.status(404).json({ message: 'Employee not found' });
+    }
 
     const [avgResult, reviewsResult] = await Promise.all([
       pool.query(
-        `SELECT ROUND(AVG(rating)::numeric, 1) as average_rating,
-                COUNT(id)::int as total_reviews
-         FROM job_reviews
-         WHERE employee_id = $1`,
-        [id]
+        `SELECT ROUND(AVG(r.rating)::numeric, 1) as average_rating,
+                COUNT(r.id)::int as total_reviews
+         FROM job_reviews r
+         JOIN users u ON r.employee_id = u.id
+         WHERE r.employee_id = $1 AND u.company_id = $2`,
+        [id, companyId]
       ),
       pool.query(
         `SELECT r.*, j.title as job_title, c.name as customer_name
          FROM job_reviews r
-         LEFT JOIN jobs j ON r.job_id = j.id
-         LEFT JOIN customers c ON r.customer_id = c.id
-         WHERE r.employee_id = $1
+         JOIN users u ON r.employee_id = u.id
+         LEFT JOIN jobs j ON r.job_id = j.id AND j.company_id = $2
+         LEFT JOIN customers c ON r.customer_id = c.id AND c.company_id = $2
+         WHERE r.employee_id = $1 AND u.company_id = $2
          ORDER BY r.created_at DESC`,
-        [id]
+        [id, companyId]
       )
     ]);
 

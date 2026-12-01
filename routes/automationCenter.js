@@ -28,6 +28,10 @@ router.get('/', authenticateToken, async (req, res) => {
 // ─── POST /api/automation-center (Create Zero-Code Automation Rule) ───────
 router.post('/', authenticateToken, async (req, res) => {
   try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can create automation rules' });
+    }
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) return res.status(403).json({ message: 'No company associated with this account' });
     const { rule_name, trigger_event, action_type } = req.body;
@@ -69,6 +73,10 @@ router.post('/', authenticateToken, async (req, res) => {
 // ─── POST /api/automation-center/evaluate (Trigger Rule Evaluation Manually) ─
 router.post('/evaluate', authenticateToken, async (req, res) => {
   try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      return res.status(403).json({ message: 'Only owners or admins can evaluate automation rules' });
+    }
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) return res.status(403).json({ message: 'No company associated with this account' });
     const { trigger_event, jobId, machineId, itemId, details } = req.body;

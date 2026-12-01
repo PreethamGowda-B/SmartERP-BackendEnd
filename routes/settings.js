@@ -3,6 +3,7 @@ const router = express.Router();
 const bcrypt = require('bcrypt');
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
+const { redisClient } = require('../utils/redis');
 
 // ─── Ensure optional columns exist ────────────────────────────────────────────
 // companies table has: id, company_id (short code VARCHAR), company_name, owner_id, created_at
@@ -123,14 +124,17 @@ router.put('/change-password', authenticateToken, async (req, res) => {
         if (!currentPassword || !newPassword) {
             return res.status(400).json({ message: 'Both current and new password are required' });
         }
-        if (newPassword.length < 6) {
-            return res.status(400).json({ message: 'New password must be at least 6 characters' });
+        if (typeof newPassword !== 'string' || newPassword.length < 8) {
+            return res.status(400).json({ message: 'New password must be at least 8 characters' });
         }
 
         const userResult = await pool.query(
             `SELECT password_hash FROM users WHERE id = $1`, [userId]
         );
         if (!userResult.rows.length) return res.status(404).json({ message: 'User not found' });
+        if (!userResult.rows[0].password_hash) {
+            return res.status(400).json({ message: 'This account does not have a local password configured' });
+        }
 
         const match = await bcrypt.compare(currentPassword, userResult.rows[0].password_hash);
         if (!match) {
@@ -139,6 +143,10 @@ router.put('/change-password', authenticateToken, async (req, res) => {
 
         const newHash = await bcrypt.hash(newPassword, 10);
         await pool.query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [newHash, userId]);
+        await pool.query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [userId]).catch(() => {});
+        if (redisClient && redisClient.status === 'ready') {
+            await redisClient.set(`token_revoked:${userId}`, Date.now().toString(), 'EX', 86400).catch(() => {});
+        }
 
         res.json({ message: 'Password changed successfully' });
     } catch (err) {
@@ -218,32 +226,32 @@ router.put('/company', authenticateToken, async (req, res) => {
         }
         if (!companyDbId) return res.status(404).json({ message: 'Company not found' });
 
-        // Merge all branding, tax, and bank fields into settings JSONB
+        // Merge only allowlisted branding, tax, and bank fields into settings JSONB
         const existingRes = await pool.query(`SELECT settings FROM companies WHERE id = $1`, [companyDbId]);
         const existingSettings = existingRes.rows[0]?.settings || {};
+        const safeSettingsInput = settings && typeof settings === 'object' ? settings : {};
 
         const mergedSettings = {
             ...existingSettings,
-            ...(settings || {}),
-            legal_name: req.body.legal_name ?? settings?.legal_name ?? existingSettings.legal_name ?? name.trim(),
-            logo_url: req.body.logo_url ?? settings?.logo_url ?? existingSettings.logo_url ?? '',
-            gstin: req.body.gstin ?? settings?.gstin ?? existingSettings.gstin ?? '',
-            pan: req.body.pan ?? settings?.pan ?? existingSettings.pan ?? '',
-            cin: req.body.cin ?? settings?.cin ?? existingSettings.cin ?? '',
-            registration_number: req.body.registration_number ?? settings?.registration_number ?? existingSettings.registration_number ?? '',
-            city: req.body.city ?? settings?.city ?? existingSettings.city ?? '',
-            state: req.body.state ?? settings?.state ?? existingSettings.state ?? '',
-            country: req.body.country ?? settings?.country ?? existingSettings.country ?? 'India',
-            pincode: req.body.pincode ?? settings?.pincode ?? existingSettings.pincode ?? '',
-            website: req.body.website ?? settings?.website ?? existingSettings.website ?? '',
-            bank_name: req.body.bank_name ?? settings?.bank_name ?? existingSettings.bank_name ?? '',
-            account_number: req.body.account_number ?? settings?.account_number ?? existingSettings.account_number ?? '',
-            ifsc_code: req.body.ifsc_code ?? settings?.ifsc_code ?? existingSettings.ifsc_code ?? '',
-            upi_id: req.body.upi_id ?? settings?.upi_id ?? existingSettings.upi_id ?? '',
-            authorized_signatory_name: req.body.authorized_signatory_name ?? settings?.authorized_signatory_name ?? existingSettings.authorized_signatory_name ?? '',
-            stamp_url: req.body.stamp_url ?? settings?.stamp_url ?? existingSettings.stamp_url ?? '',
-            terms_and_conditions: req.body.terms_and_conditions ?? settings?.terms_and_conditions ?? existingSettings.terms_and_conditions ?? '',
-            default_notes: req.body.default_notes ?? settings?.default_notes ?? existingSettings.default_notes ?? ''
+            legal_name: req.body.legal_name ?? safeSettingsInput.legal_name ?? existingSettings.legal_name ?? name.trim(),
+            logo_url: req.body.logo_url ?? safeSettingsInput.logo_url ?? existingSettings.logo_url ?? '',
+            gstin: req.body.gstin ?? safeSettingsInput.gstin ?? existingSettings.gstin ?? '',
+            pan: req.body.pan ?? safeSettingsInput.pan ?? existingSettings.pan ?? '',
+            cin: req.body.cin ?? safeSettingsInput.cin ?? existingSettings.cin ?? '',
+            registration_number: req.body.registration_number ?? safeSettingsInput.registration_number ?? existingSettings.registration_number ?? '',
+            city: req.body.city ?? safeSettingsInput.city ?? existingSettings.city ?? '',
+            state: req.body.state ?? safeSettingsInput.state ?? existingSettings.state ?? '',
+            country: req.body.country ?? safeSettingsInput.country ?? existingSettings.country ?? 'India',
+            pincode: req.body.pincode ?? safeSettingsInput.pincode ?? existingSettings.pincode ?? '',
+            website: req.body.website ?? safeSettingsInput.website ?? existingSettings.website ?? '',
+            bank_name: req.body.bank_name ?? safeSettingsInput.bank_name ?? existingSettings.bank_name ?? '',
+            account_number: req.body.account_number ?? safeSettingsInput.account_number ?? existingSettings.account_number ?? '',
+            ifsc_code: req.body.ifsc_code ?? safeSettingsInput.ifsc_code ?? existingSettings.ifsc_code ?? '',
+            upi_id: req.body.upi_id ?? safeSettingsInput.upi_id ?? existingSettings.upi_id ?? '',
+            authorized_signatory_name: req.body.authorized_signatory_name ?? safeSettingsInput.authorized_signatory_name ?? existingSettings.authorized_signatory_name ?? '',
+            stamp_url: req.body.stamp_url ?? safeSettingsInput.stamp_url ?? existingSettings.stamp_url ?? '',
+            terms_and_conditions: req.body.terms_and_conditions ?? safeSettingsInput.terms_and_conditions ?? existingSettings.terms_and_conditions ?? '',
+            default_notes: req.body.default_notes ?? safeSettingsInput.default_notes ?? existingSettings.default_notes ?? ''
         };
 
         const result = await pool.query(

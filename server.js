@@ -1481,17 +1481,26 @@ app.get("/uploads/documents/:filename", _authDoc, async (req, res) => {
   try {
     const filename = path.basename(req.params.filename); // prevent path traversal
     const companyId = req.user.companyId;
+    const role = String(req.user.role || "").toLowerCase();
+    const userId = String(req.user.userId || req.user.id || "");
+    const escapedFilename = filename.replace(/[\\%_]/g, "\\$&");
 
-    // Verify this file belongs to the requesting user's company
+    // Verify this file belongs to the requesting user's company and caller is permitted to view it
     const { pool: _pool } = require("./db");
     const check = await _pool.query(
-      `SELECT id FROM employee_documents
-       WHERE file_url LIKE $1 AND company_id::text = $2
+      `SELECT id, employee_id FROM employee_documents
+       WHERE (file_url LIKE $1 ESCAPE '\\' OR file_url = $2) AND company_id::text = $3
        LIMIT 1`,
-      [`%${filename}`, String(companyId)]
+      [`%/${escapedFilename}`, filename, String(companyId)]
     );
 
     if (!check.rows.length) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    const doc = check.rows[0];
+    const isPrivileged = ["owner", "admin", "hr", "super_admin"].includes(role);
+    if (!isPrivileged && String(doc.employee_id || "") !== userId) {
       return res.status(403).json({ message: "Access denied" });
     }
 

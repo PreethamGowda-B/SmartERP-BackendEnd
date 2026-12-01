@@ -177,43 +177,38 @@ router.post(
         }
 
         // Send notification to all employees and owner about new inventory
-        try {
-            const { createNotificationForCompany, createNotificationForOwners } = require('../utils/notificationHelpers');
-            const companyId = req.user?.companyId;
+        const companyId = req.user?.companyId;
         if (!companyId) {
             return res.status(401).json({ message: 'Not authenticated or no company associated' });
         }
 
-            // Notify Employees
-            await createNotificationForCompany({
-                company_id: companyId,
-                type: 'inventory_added',
-                idempotency_key: `inventory_added_employee:${companyId}:${newItem.id}`,
-                title: 'New Inventory Added',
-                message: `${name} (${quantity} ${itemUnit}) has been added to inventory by ${employeeName}`,
-                priority: 'low',
-                data: { inventory_id: newItem.id, item_name: name, quantity, url: '/employee/inventory' },
-                exclude_user_id: userId // Don't notify the person who added it
-            });
-
-            // Notify Owners
-            await createNotificationForOwners({
-                company_id: companyId,
-                type: 'action_inventory_added',
-                idempotency_key: `inventory_added_owner:${companyId}:${newItem.id}`,
-                title: '📦 Inventory Updated',
-                message: `${employeeName} added ${newItem.name} to the stock.`,
-                priority: 'medium',
-                data: { inventory_id: newItem.id, item_name: name, url: '/owner/inventory' },
-                exclude_user_id: userId
-            });
-
-            console.log(`✅ Broadcast notifications sent for new inventory: ${name}`);
-        } catch (notifErr) {
-            console.error('❌ Failed to send inventory notifications:', notifErr);
-        }
-
         res.status(201).json(newItem);
+
+        setImmediate(() => {
+            const { createNotificationForCompany, createNotificationForOwners } = require('../utils/notificationHelpers');
+            Promise.all([
+                createNotificationForCompany({
+                    company_id: companyId,
+                    type: 'inventory_added',
+                    idempotency_key: `inventory_added_employee:${companyId}:${newItem.id}`,
+                    title: 'New Inventory Added',
+                    message: `${name} (${quantity} ${itemUnit}) has been added to inventory by ${employeeName}`,
+                    priority: 'low',
+                    data: { inventory_id: newItem.id, item_name: name, quantity, url: '/employee/inventory' },
+                    exclude_user_id: userId
+                }),
+                createNotificationForOwners({
+                    company_id: companyId,
+                    type: 'action_inventory_added',
+                    idempotency_key: `inventory_added_owner:${companyId}:${newItem.id}`,
+                    title: '📦 Inventory Updated',
+                    message: `${employeeName} added ${newItem.name} to the stock.`,
+                    priority: 'medium',
+                    data: { inventory_id: newItem.id, item_name: name, url: '/owner/inventory' },
+                    exclude_user_id: userId
+                })
+            ]).catch(notifErr => console.error('❌ Failed to send inventory notifications:', notifErr));
+        });
     } catch (err) {
         console.error('Error creating inventory item:', err);
         res.status(500).json({ message: 'Server error creating inventory item' });
@@ -255,8 +250,8 @@ router.get('/', authenticateToken, async (req, res) => {
             params.push('%' + supplier + '%');
         }
 
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 100;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
         const offset = (page - 1) * limit;
 
         // ── Count Query (Replicate filters) ──────────────────────────────────
@@ -455,39 +450,44 @@ router.put(
         // Track changes in history
         await trackAllChanges(id, oldItem, newItem, userId, userName);
 
-        // 📣 Push Notification: Notify Owners about Inventory Update
-        try {
-            const { createNotificationForOwners } = require('../utils/notificationHelpers');
-            const companyId = req.user?.companyId;
+        const companyId = req.user?.companyId;
         if (!companyId) {
             return res.status(401).json({ message: 'Not authenticated or no company associated' });
         }
 
-            await createNotificationForOwners({
-                company_id: companyId,
-                type: 'inventory_updated',
-                title: '📦 Inventory Updated',
-                message: `${userName} updated the item: ${newItem.name}`,
-                priority: 'low',
-                data: { inventory_id: id, item_name: newItem.name, url: '/owner/inventory' }
-            });
-
-            // Trigger Low Stock warning if quantity fell below threshold
-            if (newItem.quantity < newItem.min_quantity && (oldItem.quantity >= oldItem.min_quantity || oldItem.min_quantity === 0)) {
-                await createNotificationForOwners({
-                    company_id: companyId,
-                    type: 'inventory_low_stock',
-                    title: '⚠️ Low Stock Alert',
-                    message: `${newItem.name} is running low (${newItem.quantity} ${newItem.unit} remaining).`,
-                    priority: 'high',
-                    data: { inventory_id: id, item_name: newItem.name, quantity: newItem.quantity, url: '/owner/inventory' }
-                });
-            }
-        } catch (notifErr) {
-            console.error('❌ Failed to send inventory update notification:', notifErr.message);
-        }
-
         res.json(newItem);
+
+        // 📣 Push Notification asynchronously: Notify Owners about Inventory Update
+        setImmediate(() => {
+            const { createNotificationForOwners } = require('../utils/notificationHelpers');
+            const notifications = [
+                createNotificationForOwners({
+                    company_id: companyId,
+                    type: 'inventory_updated',
+                    title: '📦 Inventory Updated',
+                    message: `${userName} updated the item: ${newItem.name}`,
+                    priority: 'low',
+                    data: { inventory_id: id, item_name: newItem.name, url: '/owner/inventory' }
+                })
+            ];
+
+            if (newItem.quantity < newItem.min_quantity && (oldItem.quantity >= oldItem.min_quantity || oldItem.min_quantity === 0)) {
+                notifications.push(
+                    createNotificationForOwners({
+                        company_id: companyId,
+                        type: 'inventory_low_stock',
+                        title: '⚠️ Low Stock Alert',
+                        message: `${newItem.name} is running low (${newItem.quantity} ${newItem.unit} remaining).`,
+                        priority: 'high',
+                        data: { inventory_id: id, item_name: newItem.name, quantity: newItem.quantity, url: '/owner/inventory' }
+                    })
+                );
+            }
+
+            Promise.all(notifications).catch(notifErr =>
+                console.error('❌ Failed to send inventory update notification:', notifErr.message)
+            );
+        });
     } catch (err) {
         console.error('Error updating inventory item:', err);
         res.status(500).json({ message: 'Server error updating inventory item' });

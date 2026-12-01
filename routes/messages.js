@@ -10,7 +10,8 @@ const { selectRequestAuthToken } = require('../middleware/requestAuthToken');
 const { authorizeMedia } = require('../services/mediaAuthorization');
 const { createNotification, broadcastToUser } = require('../utils/notificationHelpers');
 const { loadPlan, checkPlanLimit } = require('../middleware/planMiddleware');
-const redisClient = require('../utils/redis');
+const { storage } = require('../middleware/als');
+const { redisClient } = require('../utils/redis');
 const { cloudinary, hasCloudinaryConfig } = require('../config/cloudinary');
 const { requireValidFileSignature } = require('../utils/fileValidation');
 const { recordCompanyStorageUsage, removeCompanyStorageUsage } = require('../services/companyStorage');
@@ -695,15 +696,14 @@ router.patch('/conversation/:conversationId/read', async (req, res) => {
     if (unreadMessages.rows.length > 0) {
       const messageIds = unreadMessages.rows.map(r => r.id);
 
-      // Bulk upsert read receipts
-      for (const msgId of messageIds) {
-        await pool.query(
-          `INSERT INTO message_read_receipts (message_id, user_id, status, created_at)
-           VALUES ($1, $2::UUID, 'read', NOW())
-           ON CONFLICT (message_id, user_id, status) DO NOTHING`,
-          [msgId, String(currentUserId)]
-        );
-      }
+      // Single batched upsert for read receipts (replaces N+1 sequential INSERTs)
+      await pool.query(
+        `INSERT INTO message_read_receipts (message_id, user_id, status, created_at)
+         SELECT msg_id, $2::UUID, 'read', NOW()
+         FROM UNNEST($1::UUID[]) AS msg_id
+         ON CONFLICT (message_id, user_id, status) DO NOTHING`,
+        [messageIds, String(currentUserId)]
+      );
 
       // Find the sender of these messages (the other participant) to broadcast receipt_update
       const senderResult = await pool.query(
@@ -958,9 +958,8 @@ router.post('/job/:jobId', async (req, res) => {
 
     const newMessage = result.rows[0];
 
-    // Publish SSE to customer portal
+    // Publish SSE to customer portal (uses top-level { redisClient })
     try {
-      const redisClient = require('../utils/redis');
       if (redisClient && redisClient.status === 'ready') {
         redisClient.publish(
           `customer_job_events:${jobId}`,
@@ -969,11 +968,13 @@ router.post('/job/:jobId', async (req, res) => {
       }
     } catch { }
 
-    // Notify customer (NOT the employee sender)
-    try {
-      if (job.customer_id) {
+    res.status(201).json(newMessage);
+
+    // Notify customer asynchronously after returning HTTP response
+    if (job.customer_id) {
+      setImmediate(() => {
         const { createCustomerPortalNotification } = require('../utils/notificationHelpers');
-        await createCustomerPortalNotification({
+        createCustomerPortalNotification({
           customerId: job.customer_id,
           companyId: String(companyId),
           type: 'customer_message',
@@ -981,11 +982,9 @@ router.post('/job/:jobId', async (req, res) => {
           message: `${senderName}: ${message.trim().substring(0, 60)}${message.length > 60 ? '…' : ''}`,
           jobId,
           url: `/customer/job/${jobId}`,
-        });
-      }
-    } catch { }
-
-    res.status(201).json(newMessage);
+        }).catch(() => { });
+      });
+    }
   } catch (err) {
     console.error('Error sending job message:', err);
     res.status(500).json({ message: 'Server error' });
@@ -1016,26 +1015,24 @@ router.get('/job-conversations', async (req, res) => {
           j.customer_id,
           c.name            AS customer_name,
           c.email           AS customer_email,
-          MAX(jm.created_at) AS last_message_time,
-          (SELECT COALESCE(NULLIF(message, ''), '📎 ' || file_name, '') FROM job_messages jm2
-            WHERE jm2.job_id = j.id
-            ORDER BY jm2.created_at DESC LIMIT 1) AS last_message,
-          COUNT(DISTINCT jm.id)      AS total_messages,
-          -- Unread count: messages from customer that staff haven't read
-          COUNT(DISTINCT jm_unread.id) AS unread_count
+          jm_stats.last_message_time,
+          jm_stats.last_message,
+          COALESCE(jm_stats.total_messages, 0) AS total_messages,
+          COALESCE(jm_stats.unread_count, 0)   AS unread_count
        FROM jobs j
        LEFT JOIN customers c ON c.id = j.customer_id
-       LEFT JOIN job_messages jm ON jm.job_id = j.id
-       LEFT JOIN job_messages jm_unread ON (
-             jm_unread.job_id = j.id
-         AND jm_unread.sender_type = 'customer'
-         AND jm_unread.read_by_employee = false
-       )
+       LEFT JOIN LATERAL (
+         SELECT
+           MAX(jm.created_at) AS last_message_time,
+           (ARRAY_AGG(COALESCE(NULLIF(jm.message, ''), '📎 ' || jm.file_name, '') ORDER BY jm.created_at DESC))[1] AS last_message,
+           COUNT(*)::int AS total_messages,
+           COUNT(*) FILTER (WHERE jm.sender_type = 'customer' AND jm.read_by_employee = false)::int AS unread_count
+         FROM job_messages jm
+         WHERE jm.job_id = j.id
+       ) jm_stats ON TRUE
        WHERE j.company_id::text = $1
          AND j.customer_id IS NOT NULL
-       GROUP BY j.id, j.title, j.status, j.employee_status, j.customer_id,
-                c.name, c.email
-       ORDER BY last_message_time DESC NULLS LAST`;
+       ORDER BY jm_stats.last_message_time DESC NULLS LAST`;
       queryParams = [String(companyId)];
     } else {
       query = `SELECT
@@ -1046,27 +1043,25 @@ router.get('/job-conversations', async (req, res) => {
           j.customer_id,
           c.name            AS customer_name,
           c.email           AS customer_email,
-          MAX(jm.created_at) AS last_message_time,
-          (SELECT COALESCE(NULLIF(message, ''), '📎 ' || file_name, '') FROM job_messages jm2
-            WHERE jm2.job_id = j.id
-            ORDER BY jm2.created_at DESC LIMIT 1) AS last_message,
-          COUNT(DISTINCT jm.id)      AS total_messages,
-          -- Unread count: messages from customer that this employee hasn't read
-          COUNT(DISTINCT jm_unread.id) AS unread_count
+          jm_stats.last_message_time,
+          jm_stats.last_message,
+          COALESCE(jm_stats.total_messages, 0) AS total_messages,
+          COALESCE(jm_stats.unread_count, 0)   AS unread_count
        FROM jobs j
        LEFT JOIN customers c ON c.id = j.customer_id
-       LEFT JOIN job_messages jm ON jm.job_id = j.id
-       LEFT JOIN job_messages jm_unread ON (
-             jm_unread.job_id = j.id
-         AND jm_unread.sender_type = 'customer'
-         AND jm_unread.read_by_employee = false
-       )
+       LEFT JOIN LATERAL (
+         SELECT
+           MAX(jm.created_at) AS last_message_time,
+           (ARRAY_AGG(COALESCE(NULLIF(jm.message, ''), '📎 ' || jm.file_name, '') ORDER BY jm.created_at DESC))[1] AS last_message,
+           COUNT(*)::int AS total_messages,
+           COUNT(*) FILTER (WHERE jm.sender_type = 'customer' AND jm.read_by_employee = false)::int AS unread_count
+         FROM job_messages jm
+         WHERE jm.job_id = j.id
+       ) jm_stats ON TRUE
        WHERE j.assigned_to::text = $1
          AND j.company_id::text = $2
          AND j.customer_id IS NOT NULL
-       GROUP BY j.id, j.title, j.status, j.employee_status, j.customer_id,
-                c.name, c.email
-       ORDER BY last_message_time DESC NULLS LAST`;
+       ORDER BY jm_stats.last_message_time DESC NULLS LAST`;
       queryParams = [String(employeeId), String(companyId)];
     }
 
@@ -1160,8 +1155,8 @@ router.post(
       const cleanMime = (validatedMime || mimetype || '').split(';')[0].trim().toLowerCase();
       const isImage = cleanMime.startsWith('image/');
       const isAudio = cleanMime.startsWith('audio/');
-      const folder = 'smarterp/messages';
       companyId = req.user?.companyId || req.user?.company_id;
+      const folder = `smarterp/${companyId || 'global'}/messages`;
       storageKey = `message-upload:${crypto.randomUUID()}`;
       await recordCompanyStorageUsage(companyId, storageKey, size, 'message_attachment');
 
@@ -1175,7 +1170,7 @@ router.post(
               {
                 folder,
                 resource_type: isImage ? 'image' : isAudio ? 'video' : 'auto',
-                public_id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+                public_id: `msg_${crypto.randomUUID()}`,
                 ...(isImage && { transformation: [{ width: 1200, crop: 'limit' }] })
               },
               (error, result) => {
@@ -1206,9 +1201,12 @@ router.post(
           ),
         });
         const mediaId = insertRes.rows[0].id;
-        const reqHost = req.get('host') || 'api.prozync.in';
-        const protocol = req.protocol === 'http' && !req.secure ? 'http' : 'https';
-        fileUrl = `${protocol}://${reqHost}/api/messages/media/${mediaId}`;
+        const configuredBase = process.env.BASE_URL || process.env.BACKEND_URL ||
+          (process.env.NODE_ENV === 'production' ? 'https://api.prozync.in' : null);
+        const baseOrigin = configuredBase
+          ? configuredBase.replace(/\/+$/, '')
+          : `${req.protocol === 'http' && !req.secure ? 'http' : 'https'}://${req.get('host') || 'localhost:4000'}`;
+        fileUrl = `${baseOrigin}/api/messages/media/${mediaId}`;
       }
 
       res.json({

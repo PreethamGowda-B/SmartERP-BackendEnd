@@ -9,6 +9,10 @@ const EventMessagingService = require('../services/eventMessagingService');
 const AttendancePolicy = require('../services/attendancePolicyService');
 const { canAccessHrAnalytics } = require('../services/attendanceAccess');
 
+function isHrPrivileged(role) {
+  return ['owner', 'admin', 'hr', 'super_admin'].includes(String(role || '').toLowerCase());
+}
+
 async function withHrTransaction(work) {
   const client = await pool.connect();
   try {
@@ -100,13 +104,19 @@ router.get('/requests', authenticateToken, async (req, res) => {
   try {
     const companyId = req.user.companyId;
     const { status = 'all' } = req.query;
+    const userId = req.user.userId || req.user.id;
 
     let query = `SELECT * FROM hr_employee_requests WHERE company_id = $1`;
     let params = [companyId];
 
+    if (!isHrPrivileged(req.user.role)) {
+      params.push(userId);
+      query += ` AND user_id::text = $${params.length}::text`;
+    }
+
     if (status !== 'all') {
-      query += ` AND status = $2`;
       params.push(status);
+      query += ` AND status = $${params.length}`;
     }
     query += ` ORDER BY created_at DESC LIMIT 100`;
 
@@ -295,6 +305,9 @@ router.patch('/requests/:id/review', authenticateToken, async (req, res) => {
 
 // ── 3. GET & POST /api/hr/recruitment — ATS Candidates & Offer Letters ──────
 router.get('/recruitment', authenticateToken, async (req, res) => {
+  if (!isHrPrivileged(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
   try {
     const companyId = req.user.companyId;
     const result = await pool.query(`SELECT * FROM hr_recruitment_candidates WHERE company_id = $1 ORDER BY created_at DESC`, [companyId]);
@@ -305,6 +318,9 @@ router.get('/recruitment', authenticateToken, async (req, res) => {
 });
 
 router.post('/recruitment', authenticateToken, async (req, res) => {
+  if (!isHrPrivileged(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
   try {
     const companyId = req.user.companyId;
     const { name, email, phone, designation, department, stage = 'sourced', interview_rating = 0.0 } = req.body;
@@ -367,12 +383,16 @@ router.post('/skills', authenticateToken, async (req, res) => {
 router.get('/assets', authenticateToken, async (req, res) => {
   try {
     const companyId = req.user.companyId;
+    const userId = req.user.userId || req.user.id;
+    const privileged = isHrPrivileged(req.user.role);
+    const params = privileged ? [companyId] : [companyId, userId];
+    const scopeFilter = privileged ? '' : 'AND a.assigned_to::text = $2::text';
     const result = await pool.query(
       `SELECT a.*, u.name as assigned_employee_name 
        FROM hr_assets a 
        LEFT JOIN users u ON a.assigned_to::text = u.id::text 
-       WHERE a.company_id = $1 ORDER BY a.created_at DESC`,
-      [companyId]
+       WHERE a.company_id = $1 ${scopeFilter} ORDER BY a.created_at DESC`,
+      params
     );
     res.json({ success: true, assets: result.rows });
   } catch (err) {
@@ -381,9 +401,19 @@ router.get('/assets', authenticateToken, async (req, res) => {
 });
 
 router.post('/assets', authenticateToken, async (req, res) => {
+  if (!isHrPrivileged(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
   try {
     const companyId = req.user.companyId;
     const { asset_name, asset_tag, category, assigned_to, condition = 'good' } = req.body;
+
+    if (assigned_to) {
+      const empCheck = await pool.query('SELECT id FROM users WHERE id::text = $1::text AND company_id::text = $2::text', [assigned_to, companyId]);
+      if (empCheck.rows.length === 0) {
+        return res.status(400).json({ message: 'Assigned employee not found in company' });
+      }
+    }
 
     const result = await pool.query(
       `INSERT INTO hr_assets (company_id, asset_name, asset_tag, category, assigned_to, assigned_at, condition)
@@ -399,6 +429,9 @@ router.post('/assets', authenticateToken, async (req, res) => {
 
 // ── 6. GET /api/hr/audit-logs — HR Immutable Audit Trail ────────────────────
 router.get('/audit-logs', authenticateToken, async (req, res) => {
+  if (!isHrPrivileged(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
   try {
     const companyId = req.user.companyId;
     const result = await pool.query(`SELECT * FROM hr_audit_logs WHERE company_id = $1 ORDER BY created_at DESC LIMIT 100`, [companyId]);
@@ -543,6 +576,9 @@ router.post('/leaves', authenticateToken, async (req, res) => {
 });
 
 router.patch('/leaves/:id/status', authenticateToken, async (req, res) => {
+  if (!isHrPrivileged(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
   try {
     const { id } = req.params;
     const { status, hr_comments } = req.body;

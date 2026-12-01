@@ -12,7 +12,7 @@ const { requireClockIn } = require('../middleware/attendanceGatekeeperMiddleware
 
 // ── Customer Portal SSE: publish job events to Redis pub/sub ──────────────────
 // Non-destructive: only fires when job has a customer_id; failure never affects response.
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 function publishCustomerJobEvent(jobId, eventPayload) {
   if (!jobId || !redisClient || redisClient.status !== 'ready') return;
@@ -66,6 +66,16 @@ router.post('/', authenticateToken, loadPlan, checkPlanLimit('job'), [
     : (assignedTo ? false : true);
 
   try {
+    if (assignedTo && req.user.companyId) {
+      const empCheck = await pool.query(
+        'SELECT id FROM users WHERE id::text = $1::text AND company_id::text = $2::text',
+        [String(assignedTo), String(req.user.companyId)]
+      );
+      if (empCheck.rows.length === 0) {
+        return res.status(400).json({ message: 'Assigned employee not found in your company' });
+      }
+    }
+
     const ownerId = req.user.role === 'owner' ? req.user.id : null;
     const initialState = assignedTo ? 'assigned' : 'open';
 
@@ -789,7 +799,7 @@ const handleJobAccept = async (req, res) => {
       }
 
       try {
-        const redisClient = require('../utils/redis');
+        const { redisClient } = require('../utils/redis');
         if (updatedJob.customer_id && redisClient && redisClient.status === 'ready') {
           const eventPayload = progress === 100
             ? { type: 'job_completed', jobId: updatedJob.id, completedAt: new Date().toISOString() }
@@ -872,6 +882,20 @@ const handleJobAccept = async (req, res) => {
     }
 
     try {
+      const nextAssignedTo =
+        (updates.assignedEmployees && updates.assignedEmployees[0]) ||
+        updates.assignedTo ||
+        null;
+      if (nextAssignedTo && companyId) {
+        const empCheck = await pool.query(
+          'SELECT id FROM users WHERE id::text = $1::text AND company_id::text = $2::text',
+          [String(nextAssignedTo), String(companyId)]
+        );
+        if (empCheck.rows.length === 0) {
+          return res.status(400).json({ message: 'Assigned employee not found in your company' });
+        }
+      }
+
       const result = await pool.query(
         `UPDATE jobs SET
          title = COALESCE($1, title),
@@ -946,16 +970,18 @@ const handleJobAccept = async (req, res) => {
    * The canonical chat routes live in routes/messages.js.
    */
   router.get('/chat-unread-count', authenticateToken, async (req, res) => {
-    const employeeId = req.user.id;
+    const employeeId = req.user.id || req.user.userId;
+    const companyId = req.user.companyId || req.user.company_id;
     try {
       const result = await pool.query(
         `SELECT COUNT(*) as count
        FROM job_messages jm
        INNER JOIN jobs j ON j.id = jm.job_id
        WHERE j.assigned_to = $1
+         AND j.company_id::text = $2::text
          AND jm.sender_type = 'customer'
          AND jm.read_by_employee = FALSE`,
-        [employeeId]
+        [employeeId, String(companyId)]
       );
       res.json({ count: parseInt(result.rows[0].count) });
     } catch (err) {
@@ -1002,9 +1028,13 @@ const handleJobAccept = async (req, res) => {
   });
 
   // ─── GET /api/jobs/invoices/all ──────────────────────────────────────────────
-  // List company job invoices (Owner Billing tab & Customer view)
+  // List company job invoices (Owner Billing tab)
   router.get('/invoices/all', authenticateToken, async (req, res) => {
     try {
+      const role = String(req.user.role || '').toLowerCase();
+      if (!['owner', 'admin', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Access denied' });
+      }
       const userCompanyId = req.user.companyId;
       const result = await pool.query(
         `SELECT i.*, j.title as job_title, COALESCE(i.customer_name, c.name, 'Customer') as customer_name 
@@ -1066,15 +1096,18 @@ const handleJobAccept = async (req, res) => {
         [userId, userCompanyId, `Job Action: ${action_type}`, `job_${module}`, JSON.stringify({ job_id: job.id, action_id: actionRecord.id, action_type, urgency })]
       ).catch(() => { });
 
-      // Notify Owners if approval required or high urgency/emergency
-      if (requiresApproval || urgency === 'emergency') {
-        const ownersRes = await pool.query("SELECT id FROM users WHERE company_id = $1 AND role IN ('owner', 'admin')", [userCompanyId]);
-        const title = urgency === 'emergency' ? `🚨 EMERGENCY ALERT on Job: ${job.title}` : `Field Action Request: ${action_type.replace(/_/g, ' ')}`;
-        const message = `${req.user.name || 'Technician'} reported: ${notes || action_type.replace(/_/g, ' ')}`;
+      res.status(201).json({
+        success: true,
+        message: 'Job action submitted successfully',
+        action: actionRecord
+      });
 
-        for (const owner of ownersRes.rows) {
-          await createNotification({
-            user_id: owner.id,
+      // Notify Owners asynchronously if approval required or high urgency/emergency
+      if (requiresApproval || urgency === 'emergency') {
+        setImmediate(() => {
+          const title = urgency === 'emergency' ? `🚨 EMERGENCY ALERT on Job: ${job.title}` : `Field Action Request: ${action_type.replace(/_/g, ' ')}`;
+          const message = `${req.user.name || 'Technician'} reported: ${notes || action_type.replace(/_/g, ' ')}`;
+          createNotificationForOwners({
             company_id: userCompanyId,
             type: urgency === 'emergency' ? 'emergency_alert' : 'field_action_request',
             title,
@@ -1082,14 +1115,8 @@ const handleJobAccept = async (req, res) => {
             priority: urgency === 'emergency' ? 'urgent' : 'high',
             data: { job_id: job.id, action_id: actionRecord.id, module, action_type }
           }).catch(() => { });
-        }
+        });
       }
-
-      res.status(201).json({
-        success: true,
-        message: 'Job action submitted successfully',
-        action: actionRecord
-      });
     } catch (err) {
       console.error('❌ Error submitting job action:', err);
       res.status(500).json({ message: 'Server error submitting job action' });
@@ -1123,6 +1150,10 @@ const handleJobAccept = async (req, res) => {
   // Fetch all pending field actions across company for Owner Approval Center
   router.get('/approvals/field-actions', authenticateToken, async (req, res) => {
     try {
+      const role = String(req.user.role || '').toLowerCase();
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Access denied' });
+      }
       const userCompanyId = String(req.user.companyId);
       const result = await pool.query(
         `SELECT ja.*, j.title as job_title, u.name as requester_name
@@ -1144,6 +1175,10 @@ const handleJobAccept = async (req, res) => {
   // Owner approval/rejection decision endpoint
   router.patch('/actions/:actionId/respond', authenticateToken, async (req, res) => {
     try {
+      const role = String(req.user.role || '').toLowerCase();
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Only owners, admins, or HR can respond to field actions' });
+      }
       const { actionId } = req.params;
       const { decision, owner_response } = req.body; // 'approved' or 'rejected'
       const userCompanyId = String(req.user.companyId);
@@ -1202,8 +1237,14 @@ const handleJobAccept = async (req, res) => {
 
       const { module, action_type, urgency, notes, evidence_urls, payload } = req.body;
 
-      const jobRes = await pool.query('SELECT title FROM jobs WHERE id = $1', [jobId]);
-      const jobTitle = jobRes.rows[0]?.title || 'Job';
+      const jobRes = await pool.query(
+        'SELECT title FROM jobs WHERE id = $1 AND company_id::text = $2::text',
+        [jobId, String(companyId)]
+      );
+      if (jobRes.rows.length === 0) {
+        return res.status(404).json({ message: 'Job not found' });
+      }
+      const jobTitle = jobRes.rows[0].title || 'Job';
 
       const result = await pool.query(
         `INSERT INTO job_action_requests
@@ -1239,6 +1280,10 @@ const handleJobAccept = async (req, res) => {
    */
   router.get('/action-requests', authenticateToken, async (req, res) => {
     try {
+      const role = String(req.user.role || '').toLowerCase();
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Access denied' });
+      }
       const companyId = req.user.companyId || req.user.company_id;
       const { status, jobId } = req.query;
 
@@ -1275,6 +1320,10 @@ const handleJobAccept = async (req, res) => {
    */
   router.patch('/action-requests/:requestId', authenticateToken, async (req, res) => {
     try {
+      const role = String(req.user.role || '').toLowerCase();
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Only owners, admins, or HR can respond to action requests' });
+      }
       const { requestId } = req.params;
       const companyId = req.user.companyId || req.user.company_id;
       const { status, owner_response } = req.body;

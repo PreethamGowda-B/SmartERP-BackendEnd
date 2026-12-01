@@ -48,26 +48,34 @@ class ReActEngine {
    * @param {string} [params.systemPromptOverride] - Optional pre-built system prompt
    * @returns {Promise<Object>} Structured AI response payload
    */
-  static async run({ userPrompt, history = [], context, systemPromptOverride = null, modelScope = 'general', toolsEnabled = true, onProgress = null }) {
+  static async run({ userPrompt, history = [], context, systemPromptOverride = null, modelScope = 'general', toolsEnabled = true, onProgress = null, imageDataUrl = null }) {
     const startTime = Date.now();
-    const task = modelScope === 'general' ? 'general' : 'reasoning';
+    const hasImage = typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/');
+    const task = hasImage ? 'vision' : (modelScope === 'general' ? 'general' : 'reasoning');
     const provider = typeof ProviderFactory.getProviderForTask === 'function' && ProviderFactory.getProvider.name === 'getProvider'
       ? ProviderFactory.getProviderForTask({ task, planTier: context?.planTier })
       : ProviderFactory.getProvider();
     const systemPrompt = systemPromptOverride || ContextEngine.generateSystemPrompt(context, modelScope);
     const executionContext = { ...context, aiModelScope: modelScope };
-    const availableTools = toolsEnabled ? pluginRegistry.getAvailableTools(executionContext) : [];
+    const availableTools = toolsEnabled && !hasImage ? pluginRegistry.getAvailableTools(executionContext) : [];
 
-    onProgress?.({ stage: 'understanding', label: 'Understanding request...' });
+    onProgress?.({ stage: 'understanding', label: hasImage ? 'Analyzing uploaded image...' : 'Understanding request...' });
 
     // Build message trajectory
+    const userMessageContent = hasImage
+      ? [
+          { type: 'text', text: userPrompt },
+          { type: 'image_url', image_url: { url: imageDataUrl } },
+        ]
+      : userPrompt;
+
     const messages = [
       { role: "system", content: systemPrompt },
       ...history.map((m) => ({
         role: m.sender === "user" ? "user" : "assistant",
         content: m.content,
       })),
-      { role: "user", content: userPrompt },
+      { role: "user", content: userMessageContent },
     ];
 
     let navigationCommand = null;
@@ -85,7 +93,7 @@ class ReActEngine {
         messages,
         tools: availableTools,
         temperature: 0.1,
-        task: modelScope === 'general' ? 'general' : 'reasoning',
+        task,
         planTier: context?.planTier || null,
       });
       usedProvider = completion.provider || provider.name || null;

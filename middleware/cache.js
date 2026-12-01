@@ -75,9 +75,12 @@ function cacheMiddleware(duration = 60) {
         return res.json(memCached);
       }
 
-      // 2. Check Redis L2 cache if available
+      // 2. Check Redis L2 cache if available (bounded timeout to prevent tail spikes)
       if (redisClient && redisClient.status === 'ready') {
-        const cachedResponse = await redisClient.get(key);
+        const cachedResponse = await Promise.race([
+          redisClient.get(key),
+          new Promise((resolve) => setTimeout(() => resolve(null), 150)),
+        ]);
         if (cachedResponse) {
           const parsed = JSON.parse(cachedResponse);
           localHttpCache.set(key, parsed, duration);
@@ -109,6 +112,19 @@ function cacheMiddleware(duration = 60) {
   };
 }
 
+async function deleteKeysByPattern(pattern) {
+  let cursor = '0';
+  let safetyIterations = 0;
+  do {
+    const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+    cursor = nextCursor;
+    if (Array.isArray(keys) && keys.length > 0) {
+      await redisClient.del(...keys).catch(() => {});
+    }
+    safetyIterations += 1;
+  } while (cursor !== '0' && safetyIterations < 200);
+}
+
 /**
  * Invalidate all cached HTTP responses for a specific company
  * @param {string|number} companyId
@@ -119,12 +135,8 @@ function invalidateHttpCache(companyId) {
 
   if (redisClient && redisClient.status === 'ready') {
     const prefix = `cache:${companyId}:`;
-    // Scan and delete in Redis
-    redisClient.keys(`${prefix}*`).then((keysToDelete) => {
-      if (keysToDelete && keysToDelete.length > 0) {
-        redisClient.del(...keysToDelete).catch(() => {});
-      }
-    }).catch(() => {});
+    // Non-blocking SCAN and delete in Redis
+    deleteKeysByPattern(`${prefix}*`).catch(() => {});
 
     // Broadcast invalidation event to peer instances
     redisClient.publish(CACHE_INVALIDATION_CHANNEL, JSON.stringify({

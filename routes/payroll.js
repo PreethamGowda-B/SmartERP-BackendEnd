@@ -40,15 +40,21 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
     // Validate numeric fields (safe addition)
     const _month = parseInt(payroll_month, 10);
     const _year = parseInt(payroll_year, 10);
-    const _baseSalary = parseFloat(base_salary);
+    const _baseSalary = Number(base_salary);
+    const _extraAmount = Number(extra_amount);
+    const _salaryIncrement = Number(salary_increment);
+    const _deduction = Number(deduction);
     if (isNaN(_month) || _month < 1 || _month > 12) {
       return res.status(400).json({ message: 'payroll_month must be between 1 and 12' });
     }
     if (isNaN(_year) || _year < 2000 || _year > 2100) {
       return res.status(400).json({ message: 'payroll_year must be a valid year' });
     }
-    if (isNaN(_baseSalary) || _baseSalary < 0) {
-      return res.status(400).json({ message: 'base_salary must be a non-negative number' });
+    if (!Number.isFinite(_baseSalary) || _baseSalary < 0) {
+      return res.status(400).json({ message: 'base_salary must be a non-negative finite number' });
+    }
+    if (!Number.isFinite(_extraAmount) || _extraAmount < 0 || !Number.isFinite(_salaryIncrement) || _salaryIncrement < 0 || !Number.isFinite(_deduction) || _deduction < 0) {
+      return res.status(400).json({ message: 'extra_amount, salary_increment, and deduction must be non-negative finite numbers' });
     }
 
     // Validate employee exists within the same company (case-insensitive, trims, includes all non-owner company staff)
@@ -98,10 +104,7 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
     // ✅ Total salary = base salary + extra + increment - deduction
     // Attendance data (presentDays, absentDays etc.) is stored for records only.
     // If the owner wants to deduct for absences, they should use the 'deduction' field explicitly.
-    const total_salary = parseFloat(base_salary) +
-      parseFloat(extra_amount) +
-      parseFloat(salary_increment) -
-      parseFloat(deduction);
+    const total_salary = Math.max(0, _baseSalary + _extraAmount + _salaryIncrement - _deduction);
 
     console.log(`📊 Payroll for ${employee.email}: Present=${presentDays}, Absent=${absentDays}, Half=${halfDays}, Total Hours=${totalHours}`);
     console.log(`💰 Base: ${base_salary}, Extra: ${extra_amount}, Increment: ${salary_increment}, Deduction: ${deduction}, Total: ${total_salary.toFixed(2)}`);

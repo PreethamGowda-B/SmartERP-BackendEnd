@@ -15,7 +15,7 @@
 'use strict';
 
 const { pool } = require('../db');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 const { createNotification } = require('../utils/notificationHelpers');
 const auditService = require('./auditService');
 const { runWithPostgresAdvisoryLock } = require('../utils/scheduledTaskLock');

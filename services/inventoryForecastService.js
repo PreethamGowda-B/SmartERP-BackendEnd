@@ -1,6 +1,6 @@
 const { pool } = require('../db');
 const ProviderFactory = require('../ai/providers/provider.factory');
-const redisClient = require('../utils/redis');
+const { redisClient } = require('../utils/redis');
 
 class InventoryForecastService {
   /**

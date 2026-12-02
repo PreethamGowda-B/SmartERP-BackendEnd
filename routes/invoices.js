@@ -187,8 +187,8 @@ router.get('/', authenticate, requireFinanceReadAccess, async (req, res) => {
 router.get('/editor-data/production-order/:productionOrderId', authenticate, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
-    if (!['owner', 'admin'].includes(String(req.user.role || '').toLowerCase())) {
-      return res.status(403).json({ error: 'Only an owner or administrator can prepare a production invoice.' });
+    if (!['owner', 'admin', 'hr'].includes(String(req.user.role || '').toLowerCase())) {
+      return res.status(403).json({ error: 'Only an owner, administrator, or HR can prepare a production invoice.' });
     }
     const editorData = await invoiceService.prepareInvoiceDataForProductionOrder(req.params.productionOrderId, companyId);
     return res.json({ success: true, ...editorData });
@@ -206,8 +206,8 @@ router.post('/production-order/:productionOrderId/draft', authenticate, async (r
   try {
     const companyId = req.user.companyId || req.user.company_id;
     const userId = req.user.id || req.user.userId;
-    if (!['owner', 'admin'].includes(String(req.user.role || '').toLowerCase())) {
-      return res.status(403).json({ error: 'Only an owner or administrator can create a production invoice.' });
+    if (!['owner', 'admin', 'hr'].includes(String(req.user.role || '').toLowerCase())) {
+      return res.status(403).json({ error: 'Only an owner, administrator, or HR can create a production invoice.' });
     }
     const invoice = await invoiceService.createProductionOrderDraft({ companyId, productionOrderId: req.params.productionOrderId, userId });
     return res.json({ success: true, invoice });
@@ -468,8 +468,8 @@ router.post('/direct-create', authenticate, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
     const userId = req.user.id || req.user.userId;
-    if (!['owner', 'admin', 'super_admin'].includes(String(req.user.role || '').toLowerCase())) {
-      return res.status(403).json({ error: 'Only an owner or administrator can issue invoices.' });
+    if (!['owner', 'admin', 'hr', 'super_admin'].includes(String(req.user.role || '').toLowerCase())) {
+      return res.status(403).json({ error: 'Only an owner, administrator, or HR can issue invoices.' });
     }
     if (!req.body?.idempotency_key) {
       return res.status(400).json({ error: 'An idempotency_key is required to issue a direct invoice.' });
@@ -501,8 +501,8 @@ function createInvoicePaymentRecordHandler(paymentService = invoiceService) {
   return async (req, res) => {
     try {
       const role = String(req.user?.role || '').toLowerCase();
-      if (!['owner', 'admin', 'super_admin'].includes(role)) {
-        return res.status(403).json({ error: 'Only owners or administrators can record invoice payments.' });
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ error: 'Only owners, administrators, or HR can record invoice payments.' });
       }
       const companyId = req.user.companyId || req.user.company_id;
       const userId = req.user.id || req.user.userId;
@@ -543,8 +543,8 @@ router.post('/finalize', authenticate, async (req, res) => {
   try {
     const companyId = req.user.companyId || req.user.company_id;
     const userId = req.user.id || req.user.userId;
-    if (!['owner', 'admin', 'super_admin'].includes(String(req.user.role || '').toLowerCase())) {
-      return res.status(403).json({ error: 'Only an owner or administrator can issue invoices.' });
+    if (!['owner', 'admin', 'hr', 'super_admin'].includes(String(req.user.role || '').toLowerCase())) {
+      return res.status(403).json({ error: 'Only an owner, administrator, or HR can issue invoices.' });
     }
     const { jobId, productionOrderId, ...invoiceData } = req.body;
 

@@ -5,8 +5,8 @@
 // explicitly audited workflow rather than a tenant endpoint without context.
 function requireFinanceReadAccess(req, res, next) {
   const role = String(req.user?.role || '').toLowerCase();
-  if (!['owner', 'admin'].includes(role)) {
-    return res.status(403).json({ error: 'Only company owners and administrators can view financial records.' });
+  if (!['owner', 'admin', 'hr'].includes(role)) {
+    return res.status(403).json({ error: 'Only company owners, administrators, and HR can view financial records.' });
   }
 
   const companyId = req.user?.companyId || req.user?.company_id;

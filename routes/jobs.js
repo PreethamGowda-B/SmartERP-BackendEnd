@@ -997,8 +997,8 @@ const handleJobAccept = async (req, res) => {
       const { id } = req.params;
       const userCompanyId = req.user.companyId || req.user.company_id;
       const role = String(req.user.role || '').toLowerCase();
-      if (!['owner', 'admin', 'super_admin'].includes(role)) {
-        return res.status(403).json({ message: 'Only an owner or administrator can prepare a job invoice.' });
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
+        return res.status(403).json({ message: 'Only an owner, administrator, or HR can prepare a job invoice.' });
       }
 
       // Fetch job record with strict tenant isolation
@@ -1032,7 +1032,7 @@ const handleJobAccept = async (req, res) => {
   router.get('/invoices/all', authenticateToken, async (req, res) => {
     try {
       const role = String(req.user.role || '').toLowerCase();
-      if (!['owner', 'admin', 'super_admin'].includes(role)) {
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(role)) {
         return res.status(403).json({ message: 'Access denied' });
       }
       const userCompanyId = req.user.companyId;

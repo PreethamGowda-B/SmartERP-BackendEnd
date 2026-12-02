@@ -208,8 +208,8 @@ router.get('/', authenticateToken, loadPlan, requireFeature('payroll'), async (r
     let query;
     let params;
 
-    if (role === 'owner' || role === 'admin') {
-      // Owner sees payroll records for their company only
+    if (role === 'owner' || role === 'admin' || role === 'hr') {
+      // Owner, admin, and HR see generated payroll records for their company
       query = `SELECT * FROM payroll WHERE company_id = $1`;
       params = [req.user.companyId];
 
@@ -260,8 +260,8 @@ router.get('/', authenticateToken, loadPlan, requireFeature('payroll'), async (r
 router.get('/all', authenticateToken, loadPlan, requireFeature('payroll'), async (req, res) => {
   try {
     const { role, companyId } = req.user;
-    if (role !== 'owner' && role !== 'admin') {
-      return res.status(403).json({ message: 'Only owners can view payroll summaries' });
+    if (role !== 'owner' && role !== 'admin' && role !== 'hr') {
+      return res.status(403).json({ message: 'Only owners, administrators, or HR can view payroll summaries' });
     }
 
     const { month, year, employee_email } = req.query;

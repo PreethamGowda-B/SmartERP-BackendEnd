@@ -37,7 +37,6 @@ const permissions = {
     'attendance:read',
     'attendance:write',
     'payroll:read',
-    'payroll:write',
     'documents:read',
     'documents:write',
     'hr:read',
@@ -45,6 +44,9 @@ const permissions = {
     'messages:read',
     'messages:write',
     'jobs:read',
+    'jobs:write',
+    'invoices:read',
+    'invoices:write',
     'inventory:read'
   ]
 };

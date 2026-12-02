@@ -944,8 +944,7 @@ router.post('/job/:jobId', async (req, res) => {
     const job = jobCheck.rows[0];
     const senderName = job.employee_name || (isOwnerOrAdmin ? 'Owner' : 'Technician');
 
-    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(String(companyId));
-    const safeCompanyId = isUUID ? String(companyId) : null;
+    const safeCompanyId = job.company_id != null ? String(job.company_id) : String(companyId);
 
     // Insert message
     const result = await pool.query(

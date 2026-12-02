@@ -21,11 +21,19 @@ router.get('/', async (req, res) => {
 
     // Fetch invoices, job attachments, and reports strictly for this customer and company
     const query = `
-      SELECT id::text, COALESCE(invoice_number, 'Invoice #' || id::text) as name, 'Invoice' as category, pdf_url as file_url, created_at
+      SELECT id::text,
+             COALESCE(invoice_number, 'Invoice #' || id::text) as name,
+             'Invoice' as category,
+             COALESCE(NULLIF(pdf_url, ''), '/api/invoices/' || id::text || '/pdf') as file_url,
+             created_at
       FROM invoices
       WHERE customer_id::text = $1::text AND company_id::text = $2::text
       UNION ALL
-      SELECT id::text, COALESCE(title, 'Job Report #' || id::text) as name, 'Service Report' as category, '' as file_url, created_at
+      SELECT id::text,
+             COALESCE(title, 'Job Report #' || id::text) as name,
+             'Service Report' as category,
+             '/customer/job/' || id::text as file_url,
+             created_at
       FROM jobs
       WHERE customer_id::text = $1::text AND company_id::text = $2::text AND status = 'completed'
       ORDER BY created_at DESC
@@ -35,7 +43,7 @@ router.get('/', async (req, res) => {
     const result = await pool.query(query, [customerId, companyId]).catch(async (err) => {
       console.warn("⚠️ Query customer documents UNION failed, falling back to simple query:", err.message);
       return pool.query(
-        `SELECT id::text, COALESCE(invoice_number, 'Invoice #' || id::text) as name, 'Invoice' as category, pdf_url as file_url, created_at FROM invoices WHERE customer_id::text = $1::text AND company_id::text = $2::text ORDER BY created_at DESC`,
+        `SELECT id::text, COALESCE(invoice_number, 'Invoice #' || id::text) as name, 'Invoice' as category, COALESCE(NULLIF(pdf_url, ''), '/api/invoices/' || id::text || '/pdf') as file_url, created_at FROM invoices WHERE customer_id::text = $1::text AND company_id::text = $2::text ORDER BY created_at DESC`,
         [customerId, companyId]
       ).catch(() => ({ rows: [] }));
     });

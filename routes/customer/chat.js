@@ -257,8 +257,7 @@ router.post('/', async (req, res) => {
       };
     }
 
-    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(String(companyId));
-    const safeCompanyId = isUUID ? String(companyId) : null;
+    const safeCompanyId = job.company_id != null ? String(job.company_id) : String(companyId);
 
     // Insert message — unread for employee by default
     const result = await pool.query(

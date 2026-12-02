@@ -57,6 +57,12 @@ test('employee onboarding is the one explicit temporary-token staff identity-lin
   }).bypassRls, true);
 });
 
+test('staff signup OTP send and verify routes receive cross-tenant identity lookup context', () => {
+  const staffScope = createAuthRouteRlsScope({ storage, crossTenantRoutes: STAFF_IDENTITY_LOOKUP_ROUTES });
+  assert.equal(invoke(staffScope, { method: 'POST', path: '/send-otp' }).bypassRls, true);
+  assert.equal(invoke(staffScope, { method: 'POST', path: '/verify-otp' }).bypassRls, true);
+});
+
 test('customer cross-tenant context is restricted to enumerated authentication and bootstrap routes', () => {
   const customerScope = createAuthRouteRlsScope({ storage, crossTenantRoutes: CUSTOMER_IDENTITY_LOOKUP_ROUTES });
   assert.equal(invoke(customerScope, { method: 'POST', path: '/login' }).bypassRls, true);

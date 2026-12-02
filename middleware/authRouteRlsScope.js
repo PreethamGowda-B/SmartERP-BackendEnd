@@ -26,6 +26,7 @@ const STAFF_IDENTITY_LOOKUP_ROUTES = new Map([
   ['/google/callback', new Set(['GET'])],
   ['/exchange-code', new Set(['POST'])],
   ['/send-otp', new Set(['POST'])],
+  ['/verify-otp', new Set(['POST'])],
   ['/forgot-password', new Set(['POST'])],
   ['/verify-reset-otp', new Set(['POST'])],
   ['/reset-password', new Set(['POST'])],

@@ -11,7 +11,7 @@ class JobService {
     const safeLimit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(parsedLimit, 100)) : 50;
 
     let query = `
-      SELECT id, title, description, status, priority, created_at, updated_at
+      SELECT id, title, description, status, priority, created_at
       FROM jobs
       WHERE company_id::text = $1
     `;
@@ -71,8 +71,8 @@ class JobService {
 
     const res = await queryable.query(
       `INSERT INTO jobs 
-       (title, description, priority, status, company_id, is_ai_created, created_by, created_through, created_at, updated_at)
-       VALUES ($1, $2, $3, 'open', $4, $5, $6, 'SmartERP Intelligence', NOW(), NOW())
+       (title, description, priority, status, company_id, is_ai_created, created_by, created_through, created_at)
+       VALUES ($1, $2, $3, 'open', $4, $5, $6, 'SmartERP Intelligence', NOW())
        RETURNING id, title, priority, status, is_ai_created, created_at`,
       [title, description || "", priority || "medium", companyId, isAiCreated, createdBy]
     );

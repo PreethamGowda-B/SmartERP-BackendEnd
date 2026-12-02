@@ -569,4 +569,35 @@ describe('Performance, Cache, Messaging & AI Credit Hardening', () => {
       restore();
     }
   });
+
+  test('SCHEMA-JOBS-ACT-01: JobService omits missing jobs.updated_at and emitSystemEvent includes company_id for activities RLS', async () => {
+    const db = require('../db');
+    const origQuery = db.pool.query;
+    const seen = [];
+    db.pool.query = async (sql, params) => {
+      seen.push({ sql: String(sql), params });
+      return { rows: [] };
+    };
+
+    try {
+      const JobService = require('../services/jobService');
+      await JobService.getJobs({ companyId: 101, status: 'completed' });
+      const jobSelect = seen.find((q) => q.sql.includes('FROM jobs'));
+      assert.ok(jobSelect);
+      assert.equal(jobSelect.sql.includes('updated_at'), false);
+
+      const { emitSystemEvent } = require('../helpers/eventBus');
+      await emitSystemEvent('JOB_ACCEPTED', {
+        companyId: 101,
+        userId: '11111111-1111-4111-8111-111111111111',
+        action: 'Accepted job',
+      });
+      const actInsert = seen.find((q) => q.sql.includes('INSERT INTO activities'));
+      assert.ok(actInsert);
+      assert.ok(actInsert.sql.includes('company_id'));
+      assert.equal(actInsert.params[1], 101);
+    } finally {
+      db.pool.query = origQuery;
+    }
+  });
 });

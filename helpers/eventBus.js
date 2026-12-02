@@ -1,6 +1,7 @@
 const EventEmitter = require('events');
 const { pool } = require('../db');
 const { redisClient } = require('../utils/redis');
+const { storage } = require('../middleware/als');
 
 class SmartERPEventBus extends EventEmitter {}
 
@@ -27,14 +28,16 @@ async function emitSystemEvent(eventName, payload = {}) {
   }
 
   // 3. Log event into immutable audit trail (`activities` table)
+  const resolvedCompanyId = payload.companyId ?? storage.getStore()?.companyId ?? companyId ?? null;
   try {
     await pool.query(
-      `INSERT INTO activities (user_id, action, details, created_at)
-       VALUES ($1, $2, $3, NOW())`,
+      `INSERT INTO activities (user_id, company_id, action, details, created_at)
+       VALUES ($1, $2, $3, $4, NOW())`,
       [
         userId || '00000000-0000-0000-0000-000000000000',
+        resolvedCompanyId,
         action || eventName,
-        JSON.stringify({ eventName, companyId, ip, ...details }),
+        JSON.stringify({ eventName, companyId: resolvedCompanyId, ip, ...details }),
       ]
     );
   } catch (err) {

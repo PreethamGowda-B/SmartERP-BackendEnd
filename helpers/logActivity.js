@@ -1,4 +1,5 @@
 const { pool } = require('../db');
+const { storage } = require('../middleware/als');
 
 async function logActivity(userId, type, req = null) {
   if (!pool || !pool.query) {
@@ -10,6 +11,7 @@ async function logActivity(userId, type, req = null) {
     // Extract safe fields from request (if available)
     const ip = req?.headers?.['x-forwarded-for'] || req?.socket?.remoteAddress || null;
     const userAgent = req?.headers?.['user-agent'] || null;
+    const companyId = req?.user?.companyId || req?.user?.company_id || storage.getStore()?.companyId || null;
 
     const details = {
       ip_address: ip,
@@ -18,9 +20,9 @@ async function logActivity(userId, type, req = null) {
     };
 
     await pool.query(
-      `INSERT INTO activities (user_id, activity_type, action, details, created_at)
-       VALUES ($1, $2, $2, $3, NOW())`,
-      [userId, type, JSON.stringify(details)]
+      `INSERT INTO activities (user_id, company_id, activity_type, action, details, created_at)
+       VALUES ($1, $2, $3, $3, $4, NOW())`,
+      [userId, companyId, type, JSON.stringify(details)]
     );
   } catch (err) {
     console.error("logActivity error:", err.message);

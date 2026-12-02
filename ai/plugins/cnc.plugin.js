@@ -430,7 +430,7 @@ class CncPlugin extends BasePlugin {
 
         const limit = params.limit || 10;
         const query = `
-          SELECT j.id, j.title, j.description, j.status, j.priority, j.created_at, j.updated_at,
+          SELECT j.id, j.title, j.description, j.status, j.priority, j.created_at,
                  j.assigned_to, j.location, j.progress
           FROM jobs j
           WHERE j.company_id::text = $1::text

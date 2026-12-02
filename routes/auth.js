@@ -430,9 +430,9 @@ router.get('/google/callback', (req, res, next) => {
       }
 
       if (redisClient && redisClient.status === 'ready') {
-        await redisClient.del(`token_revoked:${user.id}`);
+        redisClient.del(`token_revoked:${user.id}`).catch(() => {});
       }
-      await logActivity(user.id, 'login_google', req);
+      logActivity(user.id, 'login_google', req).catch(() => {});
 
       const tokenFamily = crypto.randomUUID();
       const staffAccess = jwt.sign(
@@ -1331,14 +1331,12 @@ router.post("/login", async (req, res) => {
       }
     }
 
-    // Reset failed counter on successful login
+    // Reset failed counter on successful login (non-blocking)
     if (redisClient && redisClient.status === 'ready') {
-      try {
-        await redisClient.del(accThrottleKey);
-      } catch (_) {}
+      redisClient.del(accThrottleKey).catch(() => {});
     }
 
-    await logActivity(user.id, "login", req);
+    logActivity(user.id, "login", req).catch(() => {});
 
     // Generate Tokens with new lifetimes & session family identifier
     const tokenFamily = crypto.randomUUID();
@@ -1353,20 +1351,31 @@ router.post("/login", async (req, res) => {
       { expiresIn: REFRESH_EXPIRY }
     );
 
-    // Revoke all previous refresh tokens and save new token under explicit BYPASSRLS scope
-    await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
-      await pool.query(
-        `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1::uuid AND revoked = FALSE`,
-        [user.id]
-      );
-
-      // Save Refresh Token to DB (Hashed at rest) with rolling last_activity_at
-      await pool.query(
-        `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
-         VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)`,
+    // Revoke all previous refresh tokens and save new token in a single CTE under explicit BYPASSRLS scope
+    const revokedFamilies = await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
+      const result = await pool.query(
+        `WITH revoked AS (
+           UPDATE refresh_tokens
+              SET revoked = TRUE, revoked_at = NOW()
+            WHERE user_id = $1::uuid AND revoked = FALSE
+           RETURNING token_family
+         ),
+         inserted AS (
+           INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
+           VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)
+           RETURNING id
+         )
+         SELECT token_family FROM revoked WHERE token_family IS NOT NULL`,
         [user.id, hashToken(refreshToken), tokenFamily, req.headers["user-agent"], req.ip]
       );
+      return result.rows.map((r) => r.token_family).filter(Boolean);
     });
+
+    if (redisClient && redisClient.status === 'ready' && revokedFamilies.length > 0) {
+      Promise.all(
+        revokedFamilies.map((sid) => redisClient.set(`revoked_sid:${sid}`, '1', 'EX', 3600))
+      ).catch(() => {});
+    }
 
     // Set Cookies based on role
     const isSuperAdmin = user.role === 'super_admin';
@@ -2198,6 +2207,106 @@ async function updatePushToken(req, res) {
     res.status(500).json({ message: 'Server error' });
   }
 }
+
+// ─── Session Management Endpoints ────────────────────────────────────────────
+router.get('/sessions', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId || req.user.id;
+    const currentSid = req.user.sid || null;
+    const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
+      pool.query(
+        `SELECT id, token_family, user_agent, ip_address, created_at,
+                COALESCE(last_activity_at, created_at) AS last_activity_at, expires_at
+           FROM refresh_tokens
+          WHERE user_id = $1::uuid
+            AND revoked = FALSE
+            AND expires_at > NOW()
+          ORDER BY COALESCE(last_activity_at, created_at) DESC, created_at DESC`,
+        [userId]
+      )
+    );
+    const sessions = result.rows.map((row) => ({
+      id: row.id,
+      token_family: row.token_family,
+      user_agent: row.user_agent || 'Unknown device',
+      ip_address: row.ip_address || 'Unknown',
+      created_at: row.created_at,
+      last_activity_at: row.last_activity_at,
+      expires_at: row.expires_at,
+      is_current: Boolean(currentSid && row.token_family && String(row.token_family) === String(currentSid)),
+    }));
+    return res.json({ success: true, sessions });
+  } catch (err) {
+    console.error('GET /api/auth/sessions error:', err.message);
+    return res.status(500).json({ message: 'Failed to load active sessions.' });
+  }
+});
+
+router.delete('/sessions/:id', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId || req.user.id;
+    const sessionId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ message: 'Invalid session id.' });
+    }
+    const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
+      pool.query(
+        `UPDATE refresh_tokens
+            SET revoked = TRUE, revoked_at = NOW()
+          WHERE id = $1 AND user_id = $2::uuid AND revoked = FALSE
+          RETURNING id, token_family`,
+        [sessionId, userId]
+      )
+    );
+    if (!result.rows.length) {
+      return res.status(404).json({ message: 'Active session not found.' });
+    }
+    const revokedFamily = result.rows[0].token_family;
+    if (revokedFamily && redisClient && redisClient.status === 'ready') {
+      await redisClient.set(`revoked_sid:${revokedFamily}`, '1', 'EX', 3600).catch(() => {});
+    }
+    return res.json({ success: true, revokedId: sessionId, isCurrent: Boolean(req.user.sid && revokedFamily === req.user.sid) });
+  } catch (err) {
+    console.error('DELETE /api/auth/sessions/:id error:', err.message);
+    return res.status(500).json({ message: 'Failed to revoke session.' });
+  }
+});
+
+router.post('/logout-all', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId || req.user.id;
+    const keepCurrent = Boolean(req.body?.keepCurrent && req.user.sid);
+    const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
+      keepCurrent
+        ? pool.query(
+            `UPDATE refresh_tokens
+                SET revoked = TRUE, revoked_at = NOW()
+              WHERE user_id = $1::uuid AND revoked = FALSE
+                AND (token_family IS NULL OR token_family <> $2::uuid)
+              RETURNING token_family`,
+            [userId, req.user.sid]
+          )
+        : pool.query(
+            `UPDATE refresh_tokens
+                SET revoked = TRUE, revoked_at = NOW()
+              WHERE user_id = $1::uuid AND revoked = FALSE
+              RETURNING token_family`,
+            [userId]
+          )
+    );
+    if (redisClient && redisClient.status === 'ready') {
+      const families = result.rows.map((r) => r.token_family).filter(Boolean);
+      await Promise.all([
+        ...families.map((sid) => redisClient.set(`revoked_sid:${sid}`, '1', 'EX', 3600)),
+        ...(!keepCurrent ? [redisClient.set(`token_revoked:${userId}`, String(Math.floor(Date.now() / 1000)), 'EX', 3600)] : []),
+      ]).catch(() => {});
+    }
+    return res.json({ success: true, revokedCount: result.rows.length });
+  } catch (err) {
+    console.error('POST /api/auth/logout-all error:', err.message);
+    return res.status(500).json({ message: 'Failed to sign out of sessions.' });
+  }
+});
 
 router._completeEmployeeOnboardingHandler = completeEmployeeOnboardingHandler;
 module.exports = router;

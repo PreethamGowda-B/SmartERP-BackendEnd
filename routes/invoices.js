@@ -524,7 +524,7 @@ function createInvoicePaymentRecordHandler(paymentService = invoiceService) {
         recordedBy: userId,
       });
 
-      logger.business("PAYMENT_RECEIVED", { invoiceId, companyId, amount, paymentMethod, recordedBy: userId });
+      logger.business("PAYMENT_RECEIVED", { invoiceId: id, companyId, amount, paymentMethod, recordedBy: userId });
       return res.json(result);
     } catch (err) {
       console.error('POST /api/invoices/:id/record-payment failed:', err?.code || 'PAYMENT_RECORDING_ERROR');

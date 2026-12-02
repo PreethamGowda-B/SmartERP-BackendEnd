@@ -188,15 +188,16 @@ class PayrollValidationService {
           period: { month, year },
         });
         const databaseStatus = analysis.overallStatus === 'passed' ? 'completed' : analysis.overallStatus;
+        const companyIdParam = /^\d+$/.test(String(companyId)) ? parseInt(String(companyId), 10) : String(companyId);
         const runResult = await client.query(
           `INSERT INTO payroll_validation_runs
              (company_id, created_by, month, year, status, total_employees_checked,
               total_anomalies_found, risk_level, audit_status, record_count,
               checks_executed, check_results, payroll_fingerprint, source_updated_at,
               is_approved, created_at, updated_at)
-           VALUES ($1::text, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(), FALSE, NOW(), NOW())
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(), FALSE, NOW(), NOW())
            RETURNING *`,
-          [String(companyId), userId, month, year, databaseStatus,
+          [companyIdParam, userId, month, year, databaseStatus,
             new Set(sources.payroll.map((row) => row.employee_id || String(row.employee_email || '').trim().toLowerCase()).filter(Boolean)).size,
             analysis.totalAnomalies, analysis.riskLevel, analysis.overallStatus,
             analysis.recordCount, analysis.checksExecuted, JSON.stringify(analysis.checks), sources.fingerprint]
@@ -207,8 +208,8 @@ class PayrollValidationService {
             `INSERT INTO payroll_validation_flags
                (validation_run_id, company_id, user_id, employee_name, flag_type, severity,
                 description, is_resolved, source_table, source_record_id, finding_details, created_at)
-             VALUES ($1, $2::text, $3, $4, $5, $6, $7, FALSE, $8, $9, $10::jsonb, NOW())`,
-            [run.id, String(companyId), finding.user_id, finding.employee_name, finding.flag_type,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $9, $10::jsonb, NOW())`,
+            [run.id, companyIdParam, finding.user_id, finding.employee_name, finding.flag_type,
               finding.severity, finding.description, finding.source_table, finding.source_record_id,
               JSON.stringify(finding.details)]
           );

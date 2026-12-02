@@ -133,6 +133,17 @@ async function authenticateToken(req, res, next) {
     // before an access token expires. The trusted lookup explicitly opts into
     // the repository's auth-route RLS bypass for this single user-id query.
     const userId = payload.id || payload.userId;
+    if (payload.sid && redisClient && redisClient.status === 'ready') {
+      try {
+        const sidRevoked = await redisClient.get(`revoked_sid:${payload.sid}`);
+        if (sidRevoked) {
+          return res.status(401).json({
+            message: 'Session has been revoked. Please sign in again.',
+            error: 'session_revoked',
+          });
+        }
+      } catch (_) {}
+    }
     try {
       const { pool } = require('../db');
       const accountState = await storage.run(

@@ -114,8 +114,8 @@ function createWarrantyClaimHandler(db = pool) {
       const claimNum = `WC-${Date.now().toString().slice(-6)}`;
       const result = await client.query(
         `INSERT INTO warranty_claims
-           (company_id, claim_number, machine_id, job_id, spare_part_name, serial_number, supplier_name, failure_reason, status, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'submitted', NOW(), NOW())
+           (company_id, claim_number, machine_id, job_id, part_name, spare_part_name, serial_number, vendor_name, supplier_name, failure_reason, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $7, $8, 'submitted', NOW(), NOW())
          RETURNING *`,
         [String(companyId), claimNum, machineId, jobId, sparePartName, serialNumber || null, supplierName, failureReason]
       );

@@ -160,6 +160,7 @@ router.get('/companies', async (req, res) => {
       FROM companies c
       LEFT JOIN users u ON c.owner_id = u.id
       LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE COALESCE(c.status, 'active') != 'deleted'
       ORDER BY c.created_at DESC
     `);
     res.json(result.rows.map(row => ({
@@ -778,12 +779,89 @@ router.patch('/companies/:id', async (req, res) => {
 });
 
 // ─── DELETE /api/admin/companies/:id ─────────────────────────────────────────
-// Permanently delete a company and all associated data (irreversible)
+// Deactivate a company and anonymize all associated staff accounts (retains statutory records)
 router.delete('/companies/:id', async (req, res) => {
-  return res.status(409).json({
-    code: 'COMPANY_RETENTION_POLICY_REQUIRED',
-    message: 'Permanent company deletion is disabled until business-record retention and foreign-key behavior are reviewed. Suspend the company instead.',
-  });
+  const { id } = req.params;
+  if (!id || !/^\d+$/.test(String(id))) {
+    return res.status(400).json({ message: 'Valid numeric company id is required.' });
+  }
+
+  let client;
+  let transactionOpen = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionOpen = true;
+
+    const compRes = await client.query(
+      'SELECT id, company_id, company_name, status FROM companies WHERE id = $1 FOR UPDATE',
+      [Number(id)]
+    );
+    if (!compRes.rows.length) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      return res.status(404).json({ message: 'Company not found.' });
+    }
+    const company = compRes.rows[0];
+    if (company.status === 'deleted') {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      return res.status(409).json({ message: 'Company is already deleted.' });
+    }
+
+    await client.query(
+      `DELETE FROM refresh_tokens
+        WHERE user_id IN (SELECT id FROM users WHERE company_id::text = $1::text)`,
+      [String(company.id)]
+    ).catch(() => {});
+
+    const userUpdate = await client.query(
+      `UPDATE users
+          SET name = 'Former User [Deleted]',
+              email = 'deleted_user_' || id::text || '@anonymized.invalid',
+              phone = NULL,
+              password_hash = NULL,
+              google_id = NULL,
+              is_active = FALSE,
+              is_deleted = TRUE,
+              deleted_at = NOW(),
+              deletion_reason = 'Company deleted by Super Admin'
+        WHERE company_id::text = $1::text
+          AND (is_deleted IS NULL OR is_deleted = FALSE)
+        RETURNING id`,
+      [String(company.id)]
+    );
+
+    await client.query(
+      `UPDATE companies
+          SET status = 'deleted',
+              subscription_status = 'cancelled',
+              is_on_trial = FALSE,
+              company_name = LEFT(company_name, 200) || ' [Deleted]',
+              contact_email = NULL,
+              phone = NULL,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [company.id]
+    );
+
+    await client.query('COMMIT');
+    transactionOpen = false;
+
+    return res.json({
+      ok: true,
+      success: true,
+      companyId: company.id,
+      deactivatedUsers: userUpdate.rows.length,
+      message: `Company "${company.company_name}" and ${userUpdate.rows.length} user account(s) have been deactivated and anonymized.`,
+    });
+  } catch (err) {
+    if (transactionOpen && client) await client.query('ROLLBACK').catch(() => {});
+    console.error('❌ Superadmin company delete error:', err.message);
+    return res.status(500).json({ message: 'Failed to delete company.' });
+  } finally {
+    client?.release();
+  }
 });
 
 // ─── GET /api/admin/companies/:id/usage ──────────────────────────────────────

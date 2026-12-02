@@ -58,11 +58,11 @@ test('tenant activity query is scoped by the authenticated company', async () =>
   assert.deepEqual(res.body.activities, [{ id: 1 }]);
 });
 
-test('Super Admin company deletion remains blocked pending retention policy', async () => {
+test('Super Admin company deletion validates numeric company id before touching storage', async () => {
   const res = response();
   await routeHandler(adminRouter, 'delete', '/companies/:id')({ params: { id: 'company-1' }, body: {} }, res);
-  assert.equal(res.statusCode, 409);
-  assert.equal(res.body.code, 'COMPANY_RETENTION_POLICY_REQUIRED');
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.message, /Valid numeric company id/i);
 });
 
 test('company status rejects unsupported values before touching storage', async () => {

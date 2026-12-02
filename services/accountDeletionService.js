@@ -67,7 +67,7 @@ class AccountDeletionService {
   /**
    * Step 1: Request Deletion Challenge for Staff User
    */
-  static async requestStaffDeletion({ userId, companyId, role, password, isOAuth = false }) {
+  static async requestStaffDeletion({ userId, companyId, role, password, otp, isOAuth = false }) {
     return storage.run({ isWebRequest: true, bypassRls: true }, async () => {
       if (!userId) {
         throw { status: 401, message: 'Unauthorized: Missing user identity.' };
@@ -87,28 +87,52 @@ class AccountDeletionService {
 
       const user = userRes.rows[0];
 
-      // 2. Re-authentication verification
-      if (user.password_hash) {
+      // 2. Re-authentication verification (supports password OR Email OTP)
+      const trimmedOtp = typeof otp === 'string' ? otp.trim() : '';
+      if (trimmedOtp) {
+        const normalizedEmail = String(user.email || '').toLowerCase().trim();
+        const hmacSecret = process.env.JWT_SECRET;
+        if (!hmacSecret || String(hmacSecret).trim().length < 32) {
+          throw { status: 500, message: 'Server OTP verification is not configured.' };
+        }
+        const submittedHash = crypto
+          .createHmac('sha256', hmacSecret)
+          .update(trimmedOtp + normalizedEmail)
+          .digest('hex');
+        const otpResult = await pool.query(
+          `SELECT id, otp_code
+             FROM email_otps
+            WHERE LOWER(email) = $1
+              AND account_type = 'staff'
+              AND purpose = 'email_verification'
+              AND used = FALSE
+              AND expires_at > NOW()
+            ORDER BY created_at DESC
+            LIMIT 1`,
+          [normalizedEmail]
+        );
+        const row = otpResult.rows[0];
+        const expectedBuf = row?.otp_code ? Buffer.from(String(row.otp_code), 'utf8') : null;
+        const actualBuf = Buffer.from(submittedHash, 'utf8');
+        const matched = Boolean(
+          expectedBuf &&
+          expectedBuf.length === actualBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, actualBuf)
+        );
+        if (!matched) {
+          throw { status: 400, message: 'Invalid or expired OTP code. Please request a new verification code.' };
+        }
+        await pool.query("UPDATE email_otps SET used = TRUE WHERE id = $1", [row.id]);
+      } else if (user.password_hash) {
         if (!password) {
-          throw { status: 400, message: 'Password confirmation is required to delete your account.' };
+          throw { status: 400, message: 'Password confirmation or Email OTP is required to delete your account.' };
         }
         const match = await bcrypt.compare(password, user.password_hash);
         if (!match) {
           throw { status: 401, message: 'Invalid password confirmation. Account deletion rejected.' };
         }
-      } else if (otp) {
-        // Support direct OTP verification for Google OAuth users
-        const submittedHash = crypto.createHash("sha256").update(otp.toString().trim() + user.email.toLowerCase()).digest("hex");
-        const otpResult = await pool.query(
-          "SELECT * FROM email_otps WHERE email = $1 AND otp_code = $2 AND used = FALSE AND expires_at > NOW() ORDER BY created_at DESC LIMIT 1",
-          [user.email.toLowerCase(), submittedHash]
-        );
-        if (otpResult.rows.length === 0) {
-          throw { status: 400, message: 'Invalid or expired OTP code. Please request a new verification code.' };
-        }
-        await pool.query("UPDATE email_otps SET used = TRUE WHERE id = $1", [otpResult.rows[0].id]);
       } else if (user.google_id && !isOAuth) {
-        throw { status: 400, message: 'Your account was created via Google without a password. Please reset your password via Email OTP or verify with OTP to proceed.' };
+        throw { status: 400, message: 'Your account was created via Google without a password. Please verify with Email OTP to proceed.' };
       }
 
       // 3. Special Owner Protection Rules

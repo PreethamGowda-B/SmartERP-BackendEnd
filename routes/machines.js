@@ -3,6 +3,26 @@ const router = express.Router();
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
 
+let cachedMachineColumns = null;
+let cachedMachineColumnsAt = 0;
+
+async function getCustomerMachinesColumns() {
+  const now = Date.now();
+  if (cachedMachineColumns && (now - cachedMachineColumnsAt) < 60_000) {
+    return cachedMachineColumns;
+  }
+  const colRes = await pool.query(
+    `SELECT column_name
+       FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'customer_machines'`
+  ).catch(() => ({ rows: [] }));
+  if (colRes.rows.length > 0) {
+    cachedMachineColumns = new Set(colRes.rows.map((r) => r.column_name));
+    cachedMachineColumnsAt = now;
+  }
+  return cachedMachineColumns;
+}
+
 // ─── GET /api/machines (List machines) ──────────────────────────────────────
 router.get('/', authenticateToken, async (req, res) => {
   try {
@@ -123,24 +143,45 @@ router.post('/', authenticateToken, async (req, res) => {
       return res.status(400).json({ message: 'Machine name and serial number are required' });
     }
 
+    const candidateFields = {
+      company_id: companyId,
+      customer_id: effectiveCustomerId,
+      plant_id: plant_id || null,
+      production_line: production_line || null,
+      area_location: area_location || null,
+      machine_name: String(machine_name).trim(),
+      make: make || 'Unspecified',
+      model: model || 'Unspecified',
+      serial_number: String(serial_number).trim(),
+      controller_type: controller_type || 'Standard',
+      year_of_manufacture: year_of_manufacture || null,
+      spindle_hours,
+      installation_date: installation_date || null,
+      warranty_expiry: warranty_expiry || null,
+      warranty_end_date: warranty_expiry || null,
+      ip_address: ip_address || null,
+      iot_device_id: iot_device_id || null,
+      status,
+      health_score,
+      critical_level,
+      amc_contract_number: amc_contract_number || null,
+    };
+
+    const existingCols = await getCustomerMachinesColumns();
+    const insertCols = existingCols
+      ? Object.keys(candidateFields).filter((col) => existingCols.has(col))
+      : [
+          'company_id', 'customer_id', 'plant_id', 'production_line', 'area_location',
+          'machine_name', 'make', 'model', 'serial_number', 'controller_type',
+          'year_of_manufacture', 'spindle_hours', 'installation_date', 'warranty_end_date',
+          'status', 'health_score'
+        ];
+    const insertVals = insertCols.map((col) => candidateFields[col]);
+    const placeholders = insertCols.map((_, idx) => `$${idx + 1}`).join(', ');
+
     const result = await pool.query(
-      `INSERT INTO customer_machines (
-        company_id, customer_id, plant_id, production_line, area_location,
-        machine_name, make, model, serial_number, controller_type,
-        year_of_manufacture, spindle_hours, installation_date, warranty_expiry,
-        ip_address, iot_device_id, status, health_score, critical_level, amc_contract_number
-      ) VALUES (
-        $1, $2, $3, $4, $5,
-        $6, $7, $8, $9, $10,
-        $11, $12, $13, $14,
-        $15, $16, $17, $18, $19, $20
-      ) RETURNING *`,
-      [
-        companyId, effectiveCustomerId, plant_id || null, production_line || null, area_location || null,
-        machine_name, make || null, model || null, serial_number, controller_type || null,
-        year_of_manufacture || null, spindle_hours, installation_date || null, warranty_expiry || null,
-        ip_address || null, iot_device_id || null, status, health_score, critical_level, amc_contract_number || null
-      ]
+      `INSERT INTO customer_machines (${insertCols.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+      insertVals
     );
 
     res.status(201).json({ success: true, machine: result.rows[0] });

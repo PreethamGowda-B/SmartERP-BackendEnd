@@ -69,6 +69,26 @@ function withActiveAuthPoolMock(customQuery) {
     if (s.includes('FROM users u WHERE id = $1')) {
       return { rows: [{ is_active: true, status: 'active' }] };
     }
+    if (s.includes('FROM companies c LEFT JOIN plans p')) {
+      return {
+        rows: [{
+          company_record_id: 101,
+          company_plan_id: 3,
+          is_on_trial: false,
+          trial_ends_at: null,
+          plan_db_id: 3,
+          name: 'Enterprise',
+          employee_limit: null,
+          max_inventory_items: null,
+          max_material_requests: null,
+          messages_history_days: 365,
+          max_active_jobs: null,
+          max_storage_bytes: null,
+          features: { ai_assistant: true, payroll: true },
+          subscription_expires_at: null,
+        }],
+      };
+    }
     if (s.includes('FROM companies')) {
       return { rows: [{ id: 101, company_name: 'Acme', settings: { internal_flag: true }, is_active: true, status: 'active' }] };
     }
@@ -458,5 +478,95 @@ describe('Performance, Cache, Messaging & AI Credit Hardening', () => {
     assert.match(fab, /useAuth/);
     assert.equal(fab.includes('localStorage.getItem'), false);
     assert.equal(fab.includes('sessionStorage.getItem'), false);
+
+    const navLink = fs.readFileSync(path.join(__dirname, '..', '..', 'SmartERP-Frontend', 'components', 'nav-link.tsx'), 'utf8');
+    assert.match(navLink, /prefetch=\{false\}/);
+
+    const machinesPage = fs.readFileSync(path.join(__dirname, '..', '..', 'SmartERP-Frontend', 'app', 'owner', 'machines', 'page.tsx'), 'utf8');
+    assert.match(machinesPage, /<DialogDescription>/);
+  });
+
+  test('MACH-REG-01: POST /api/machines succeeds on legacy schema without warranty_expiry column', async () => {
+    const executedInserts = [];
+    const restore = withActiveAuthPoolMock(async (s, params) => {
+      if (s.includes('information_schema.columns')) {
+        return {
+          rows: [
+            'id', 'company_id', 'customer_id', 'plant_id', 'production_line', 'area_location',
+            'machine_name', 'make', 'model', 'serial_number', 'controller_type',
+            'year_of_manufacture', 'spindle_hours', 'installation_date',
+            'warranty_start_date', 'warranty_end_date', 'health_score', 'status',
+          ].map((column_name) => ({ column_name })),
+        };
+      }
+      if (s.includes('SELECT id FROM customers')) {
+        return { rows: [{ id: 'cust-1' }] };
+      }
+      if (s.includes('INSERT INTO customer_machines')) {
+        executedInserts.push({ s, params });
+        return { rows: [{ id: 'mach-1', machine_name: 'VMC 850', warranty_end_date: '2027-01-01' }] };
+      }
+      return { rows: [] };
+    });
+
+    try {
+      const router = require('../routes/machines');
+      const res = await invokeRouter(router, {
+        method: 'POST',
+        url: '/',
+        body: {
+          customer_id: 'cust-1',
+          machine_name: 'VMC 850',
+          serial_number: 'SN-850',
+          warranty_expiry: '2027-01-01',
+        },
+        user: { id: 'own-1', userId: 'own-1', role: 'owner', companyId: 101 },
+      });
+      assert.equal(res.status, 201);
+      assert.equal(res.body.success, true);
+      assert.equal(executedInserts.length, 1);
+      assert.equal(executedInserts[0].s.includes('warranty_expiry'), false);
+      assert.ok(executedInserts[0].s.includes('warranty_end_date'));
+    } finally {
+      restore();
+    }
+  });
+
+  test('AI-CHAT-01: POST /api/ai/agent/stream resolves completed jobs and low-stock inventory via deterministic fast path', async () => {
+    const restore = withActiveAuthPoolMock(async (s) => {
+      if (s.includes('FROM subscriptions') || s.includes('subscription_plans') || s.includes('FROM company_subscriptions')) {
+        return { rows: [{ plan_tier: 'enterprise', status: 'active', features: { ai_assistant: true }, limits: {} }] };
+      }
+      if (s.includes('FROM jobs') && s.includes('GROUP BY LOWER')) {
+        return { rows: [{ status: 'completed', count: 4 }, { status: 'open', count: 2 }] };
+      }
+      if (s.includes('FROM inventory_items') && s.includes('low_stock_count')) {
+        return { rows: [{ low_stock_count: 3 }] };
+      }
+      return { rows: [] };
+    });
+
+    try {
+      const aiRouter = require('../routes/ai.routes');
+      const resJobs = await invokeRouter(aiRouter, {
+        method: 'POST',
+        url: '/agent/stream',
+        body: { message: 'How many jobs are completed?' },
+        user: { id: 'own-1', userId: 'own-1', role: 'owner', companyId: 101 },
+      });
+      assert.equal(resJobs.status, 200);
+      assert.match(String(resJobs.body), /4\*\* out of \*\*6\*\* total jobs are currently completed/);
+
+      const resInv = await invokeRouter(aiRouter, {
+        method: 'POST',
+        url: '/agent/stream',
+        body: { message: 'Check low-stock inventory' },
+        user: { id: 'own-1', userId: 'own-1', role: 'owner', companyId: 101 },
+      });
+      assert.equal(resInv.status, 200);
+      assert.match(String(resInv.body), /3\*\* inventory item\(s\) are below/);
+    } finally {
+      restore();
+    }
   });
 });

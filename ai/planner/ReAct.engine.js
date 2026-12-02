@@ -1,4 +1,5 @@
 const ProviderFactory = require("../providers/provider.factory");
+const { isProviderAvailable } = require("../providers/providerHealth");
 const ContextEngine = require("../context/context.engine");
 const pluginRegistry = require("../plugins");
 const MetricsService = require("../telemetry/metrics.service");
@@ -52,7 +53,7 @@ class ReActEngine {
     const startTime = Date.now();
     const hasImage = typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/');
     const task = hasImage ? 'vision' : (modelScope === 'general' ? 'general' : 'reasoning');
-    const provider = typeof ProviderFactory.getProviderForTask === 'function' && ProviderFactory.getProvider.name === 'getProvider'
+    let provider = typeof ProviderFactory.getProviderForTask === 'function' && ProviderFactory.getProvider.name === 'getProvider'
       ? ProviderFactory.getProviderForTask({ task, planTier: context?.planTier })
       : ProviderFactory.getProvider();
     const systemPrompt = systemPromptOverride || ContextEngine.generateSystemPrompt(context, modelScope);
@@ -89,13 +90,39 @@ class ReActEngine {
     while (iteration < maxIterations) {
       iteration++;
 
-      const completion = await provider.generateCompletion({
-        messages,
-        tools: availableTools,
-        temperature: 0.1,
-        task,
-        planTier: context?.planTier || null,
-      });
+      let completion;
+      try {
+        completion = await provider.generateCompletion({
+          messages,
+          tools: availableTools,
+          temperature: 0.1,
+          task,
+          planTier: context?.planTier || null,
+        });
+      } catch (providerErr) {
+        const currentName = String(provider.name || '').toLowerCase();
+        const fallbackName = currentName === 'gemini' ? 'groq' : 'gemini';
+        const isRecoverable =
+          providerErr?.code === 'AI_PROVIDER_UNAVAILABLE' ||
+          Number(providerErr?.statusCode) === 503 ||
+          Number(providerErr?.statusCode) === 429;
+        if (
+          isRecoverable &&
+          ProviderFactory.isProviderConfigured(fallbackName) &&
+          isProviderAvailable(fallbackName)
+        ) {
+          provider = ProviderFactory.getProvider(fallbackName);
+          completion = await provider.generateCompletion({
+            messages,
+            tools: availableTools,
+            temperature: 0.1,
+            task,
+            planTier: context?.planTier || null,
+          });
+        } else {
+          throw providerErr;
+        }
+      }
       usedProvider = completion.provider || provider.name || null;
       usedModel = completion.model || null;
 

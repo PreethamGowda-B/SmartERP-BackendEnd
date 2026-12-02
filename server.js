@@ -274,7 +274,15 @@ app.use("/api/customer/auth", customerAuthLimiter);
 app.use("/api/v1/customer/auth", customerAuthLimiter);
 
 // ✅ Health check routes (mounted before rate limiters & v1Router for maximum speed & unthrottled uptime monitoring)
+let cachedHealthResult = null;
+let cachedHealthAt = 0;
+const HEALTH_CACHE_TTL_MS = 5000;
+
 const healthHandler = async (req, res) => {
+  const now = Date.now();
+  if (cachedHealthResult && now - cachedHealthAt < HEALTH_CACHE_TTL_MS) {
+    return res.json(cachedHealthResult);
+  }
   try {
     const result = await new Promise((resolve, reject) => {
       storage.run({ bypassRls: true }, async () => {
@@ -286,12 +294,15 @@ const healthHandler = async (req, res) => {
         }
       });
     });
-    res.json({
+    cachedHealthResult = {
       status: "ok",
       database: "connected",
       time: result.rows[0].now,
-    });
+    };
+    cachedHealthAt = Date.now();
+    res.json(cachedHealthResult);
   } catch (err) {
+    cachedHealthResult = null;
     console.error("❌ Health check failed:", err.message);
     res.status(500).json({
       status: "error",

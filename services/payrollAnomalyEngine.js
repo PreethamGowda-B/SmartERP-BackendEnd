@@ -67,9 +67,13 @@ function analyzePayroll({
   const byId = new Map(employees.filter((employee) => employee.id != null).map((employee) => [idOf(employee.id), employee]));
   const byEmail = new Map(employees.filter((employee) => employee.email).map((employee) => [emailOf(employee.email), employee]));
   const previousByEmployee = new Map();
+  const previousHistoryByEmployee = new Map();
   for (const previous of previousPayroll) {
     const key = idOf(previous.employee_id) || emailOf(previous.employee_email);
     if (!previousByEmployee.has(key)) previousByEmployee.set(key, previous);
+    const list = previousHistoryByEmployee.get(key) || [];
+    list.push(previous);
+    previousHistoryByEmployee.set(key, list);
   }
   const attendanceByEmployee = new Map();
   for (const row of attendance) {
@@ -158,20 +162,31 @@ function analyzePayroll({
     }
     spikeExamined++;
     const currentGross = grossOf(row);
+    const history = (previousHistoryByEmployee.get(key) || [])
+      .map((item) => ({ item, gross: grossOf(item) }))
+      .filter((entry) => entry.gross != null && entry.gross > 0);
     const previousGross = grossOf(previous);
-    if (currentGross == null || previousGross == null || previousGross <= 0) {
+    if (currentGross == null || (previousGross == null || previousGross <= 0) && history.length === 0) {
       spikeUnverifiable++;
       continue;
     }
-    const changePercent = roundMoney(((currentGross - previousGross) / previousGross) * 100);
-    if (changePercent > 25) {
+    const sortedGross = history.map((entry) => entry.gross).sort((a, b) => a - b);
+    const medianGross = sortedGross.length ? sortedGross[Math.floor((sortedGross.length - 1) / 2)] : null;
+    const baselineEntry = (previousGross != null && previousGross > 0 && ((currentGross - previousGross) / previousGross) * 100 > 25)
+      ? { item: previous, gross: previousGross, basisLabel: 'immediately preceding payroll period' }
+      : (medianGross != null && medianGross > 0 && ((currentGross - medianGross) / medianGross) * 100 > 25)
+        ? { item: history.find((entry) => entry.gross === medianGross)?.item || previous, gross: medianGross, basisLabel: 'historical payroll baseline' }
+        : null;
+    if (baselineEntry) {
+      const changePercent = roundMoney(((currentGross - baselineEntry.gross) / baselineEntry.gross) * 100);
       const finding = makeFinding({
         type: 'salary_spike', severity: 'warning', row, employee,
-        explanation: `Gross earnings increased ${changePercent.toFixed(1)}% from the immediately preceding payroll period. Additions and increments are included; the current schema does not distinguish one-time bonuses or arrears.`,
+        explanation: `Gross earnings increased ${changePercent.toFixed(1)}% from the ${baselineEntry.basisLabel}. Additions and increments are included; the current schema does not distinguish one-time bonuses or arrears.`,
         details: {
-          basis: 'gross_earnings', previous_period: `${priorYear}-${String(priorMonth).padStart(2, '0')}`,
-          previous_amount: previousGross, current_amount: currentGross, change_percent: changePercent,
-          previous_payroll_id: idOf(previous.id),
+          basis: 'gross_earnings',
+          previous_period: `${baselineEntry.item?.payroll_year || priorYear}-${String(baselineEntry.item?.payroll_month || priorMonth).padStart(2, '0')}`,
+          previous_amount: baselineEntry.gross, current_amount: currentGross, change_percent: changePercent,
+          previous_payroll_id: idOf(baselineEntry.item?.id),
         },
       });
       spikeFindings.push(finding);

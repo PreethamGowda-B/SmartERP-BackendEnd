@@ -132,15 +132,18 @@ async function readSources(client, companyId, month, year) {
   let previousPayroll = [];
   if (ids.length) {
     const emails = employees.map((employee) => String(employee.email || '').trim().toLowerCase()).filter(Boolean);
+    const targetPeriodIndex = Number(year) * 12 + Number(month);
     const previousResult = await client.query(
       `SELECT id::text AS id, employee_id::text AS employee_id, LOWER(TRIM(employee_email)) AS employee_email,
               base_salary, extra_amount, salary_increment, total_salary,
               payroll_month, payroll_year
          FROM payroll
-        WHERE company_id::text = $1::text AND payroll_month = $2 AND payroll_year = $3
+        WHERE company_id::text = $1::text
+          AND (payroll_year * 12 + payroll_month) < $2
+          AND (payroll_year * 12 + payroll_month) >= $3
           AND (employee_id::text = ANY($4::text[]) OR LOWER(TRIM(employee_email)) = ANY($5::text[]))
-        ORDER BY employee_id::text NULLS LAST, LOWER(TRIM(employee_email)), created_at DESC, id DESC`,
-      [String(companyId), bounds.previousMonth, bounds.previousYear, ids, emails]
+        ORDER BY employee_id::text NULLS LAST, LOWER(TRIM(employee_email)), payroll_year DESC, payroll_month DESC, created_at DESC, id DESC`,
+      [String(companyId), targetPeriodIndex, targetPeriodIndex - 6, ids, emails]
     );
     previousPayroll = previousResult.rows;
   }
@@ -196,6 +199,22 @@ class PayrollValidationService {
               checks_executed, check_results, payroll_fingerprint, source_updated_at,
               is_approved, created_at, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(), FALSE, NOW(), NOW())
+           ON CONFLICT (company_id, month, year) DO UPDATE
+             SET created_by = EXCLUDED.created_by,
+                 status = EXCLUDED.status,
+                 total_employees_checked = EXCLUDED.total_employees_checked,
+                 total_anomalies_found = EXCLUDED.total_anomalies_found,
+                 risk_level = EXCLUDED.risk_level,
+                 audit_status = EXCLUDED.audit_status,
+                 record_count = EXCLUDED.record_count,
+                 checks_executed = EXCLUDED.checks_executed,
+                 check_results = EXCLUDED.check_results,
+                 payroll_fingerprint = EXCLUDED.payroll_fingerprint,
+                 source_updated_at = NOW(),
+                 is_approved = FALSE,
+                 approved_by = NULL,
+                 approved_at = NULL,
+                 updated_at = NOW()
            RETURNING *`,
           [companyIdParam, userId, month, year, databaseStatus,
             new Set(sources.payroll.map((row) => row.employee_id || String(row.employee_email || '').trim().toLowerCase()).filter(Boolean)).size,
@@ -203,6 +222,7 @@ class PayrollValidationService {
             analysis.recordCount, analysis.checksExecuted, JSON.stringify(analysis.checks), sources.fingerprint]
         );
         const run = runResult.rows[0];
+        await client.query(`DELETE FROM payroll_validation_flags WHERE validation_run_id = $1`, [run.id]);
         for (const finding of analysis.findings) {
           await client.query(
             `INSERT INTO payroll_validation_flags

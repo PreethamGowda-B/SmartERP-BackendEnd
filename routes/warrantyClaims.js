@@ -35,12 +35,16 @@ function createWarrantyClaimsReadHandler(query = (...args) => pool.query(...args
     const sql = role === 'super_admin'
       ? `SELECT w.*, COALESCE(NULLIF(to_jsonb(w)->>'spare_part_name', ''), w.part_name) as spare_part_name,
                 COALESCE(NULLIF(to_jsonb(w)->>'supplier_name', ''), w.vendor_name) as supplier_name,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_credit_amount', '')::numeric, w.claim_amount, 0) as credit_amount,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_credit_amount', '')::numeric, w.claim_amount, 0) as supplier_credit_amount,
                 m.machine_name, m.serial_number as machine_sn
          FROM warranty_claims w
          LEFT JOIN customer_machines m ON w.machine_id::text = m.id::text AND w.company_id::text = m.company_id::text
          ORDER BY w.created_at DESC`
       : `SELECT w.*, COALESCE(NULLIF(to_jsonb(w)->>'spare_part_name', ''), w.part_name) as spare_part_name,
                 COALESCE(NULLIF(to_jsonb(w)->>'supplier_name', ''), w.vendor_name) as supplier_name,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_credit_amount', '')::numeric, w.claim_amount, 0) as credit_amount,
+                COALESCE(NULLIF(to_jsonb(w)->>'supplier_credit_amount', '')::numeric, w.claim_amount, 0) as supplier_credit_amount,
                 m.machine_name, m.serial_number as machine_sn
          FROM warranty_claims w
          LEFT JOIN customer_machines m ON w.machine_id::text = m.id::text AND w.company_id::text = m.company_id::text
@@ -188,14 +192,19 @@ function createWarrantyClaimResolveHandler(db = pool) {
       const companyScope = String(existing.company_id);
       const update = await client.query(
         `UPDATE warranty_claims
-            SET status = $1, supplier_credit_amount = $2, updated_at = NOW()
+            SET status = $1, claim_amount = $2, updated_at = NOW()
           WHERE id::text = $3::text AND company_id::text = $4::text AND status = $5
           RETURNING *`,
         [requestedStatus, creditAmount, String(req.params.id), companyScope, String(existing.status)]
       );
       if (!update.rows.length) throw new Error('Warranty claim status changed before review completed.');
 
-      const claim = update.rows[0];
+      const rawClaim = update.rows[0];
+      const claim = {
+        ...rawClaim,
+        credit_amount: rawClaim.claim_amount ?? creditAmount,
+        supplier_credit_amount: rawClaim.supplier_credit_amount ?? rawClaim.claim_amount ?? creditAmount,
+      };
       if (claim.machine_id) {
         const estimateNote = creditAmount > 0
           ? ` Supplier credit amount recorded: ₹${creditAmount.toFixed(2)}; no finance credit note was issued.`

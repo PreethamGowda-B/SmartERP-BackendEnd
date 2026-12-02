@@ -104,7 +104,7 @@ class AIDataService {
     ), pool.query(
       `SELECT COALESCE(SUM(CASE WHEN DATE(created_at) = CURRENT_DATE THEN amount ELSE 0 END), 0) AS today_revenue,
               COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) THEN amount ELSE 0 END), 0) AS month_revenue
-         FROM payments
+         FROM invoice_payments
         WHERE company_id::text = $1`,
       [String(companyId)]
     )]);
@@ -258,7 +258,7 @@ class AIDataService {
         `SELECT 
            COALESCE(SUM(CASE WHEN DATE(created_at) = CURRENT_DATE THEN amount ELSE 0 END), 0) as today_revenue,
            COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) THEN amount ELSE 0 END), 0) as month_revenue
-         FROM payments 
+         FROM invoice_payments 
          WHERE company_id::text = $1`,
         [cid]
       ),
@@ -300,9 +300,12 @@ class AIDataService {
 
       // Low stock inventory items
       pool.query(
-        `SELECT name, quantity, min_stock_level 
-         FROM inventory 
-         WHERE company_id::text = $1 AND quantity <= min_stock_level 
+        `SELECT name, quantity, COALESCE(reorder_point, min_quantity, 0) AS min_stock_level
+         FROM inventory_items
+         WHERE company_id::text = $1
+           AND COALESCE(is_deleted, FALSE) = FALSE
+           AND COALESCE(is_archived, FALSE) = FALSE
+           AND quantity <= COALESCE(reorder_point, min_quantity, 0)
          LIMIT 5`,
         [cid]
       ),

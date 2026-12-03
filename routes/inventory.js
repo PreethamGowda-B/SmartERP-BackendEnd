@@ -181,11 +181,6 @@ router.post(
         }
 
         // Send notification to all employees and owner about new inventory
-        const companyId = req.user?.companyId;
-        if (!companyId) {
-            return res.status(401).json({ message: 'Not authenticated or no company associated' });
-        }
-
         res.status(201).json(newItem);
 
         setImmediate(() => {

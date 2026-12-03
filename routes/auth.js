@@ -1926,8 +1926,7 @@ async function completeEmployeeOnboardingHandler(req, res) {
              position = COALESCE(NULLIF($3, ''), position),
              department = COALESCE(NULLIF($4, ''), department),
              company_id = $5, 
-             company_code = $6,
-             updated_at = NOW()
+             company_code = $6
          WHERE id::text = $7::text AND company_id IS NULL
          RETURNING id, name, email, role, company_id, company_code, phone, position, department`,
         [

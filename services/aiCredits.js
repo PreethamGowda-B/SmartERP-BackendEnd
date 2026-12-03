@@ -72,20 +72,26 @@ async function reserveCredits({
     const allocation = Math.max(0, Number(planCredits[normalizedTier] ?? DEFAULT_PLAN_CREDITS.starter));
 
     // Idempotency check
+    let effectiveKey = key;
     const existingLedger = await client.query(
       `SELECT id, status, credits_delta FROM public.ai_credit_ledger
         WHERE company_id = $1 AND request_key = $2 LIMIT 1`,
-      [String(companyId), key]
+      [String(companyId), effectiveKey]
     );
     if (existingLedger.rows[0]) {
-      await client.query('COMMIT');
-      return {
-        reserved: true,
-        replayed: true,
-        requestKey: key,
-        operationType,
-        cost: existingLedger.rows[0].credits_delta,
-      };
+      if (existingLedger.rows[0].status === 'refunded') {
+        // Never grant a free replay on a refunded requestKey; treat as a new chargeable attempt.
+        effectiveKey = `${key}:retry:${crypto.randomUUID().slice(0, 8)}`;
+      } else {
+        await client.query('COMMIT');
+        return {
+          reserved: true,
+          replayed: true,
+          requestKey: effectiveKey,
+          operationType,
+          cost: existingLedger.rows[0].credits_delta,
+        };
+      }
     }
 
     // Upsert & lock company balance row
@@ -196,7 +202,7 @@ async function reserveCredits({
     await client.query(
       `INSERT INTO public.ai_credit_ledger (company_id, user_id, request_key, operation_type, credits_delta, status)
        VALUES ($1, $2, $3, $4, $5, 'reserved')`,
-      [String(companyId), String(userId), key, operationType, cost]
+      [String(companyId), String(userId), effectiveKey, operationType, cost]
     );
 
     await client.query('COMMIT');
@@ -204,7 +210,7 @@ async function reserveCredits({
     return {
       reserved: true,
       replayed: false,
-      requestKey: key,
+      requestKey: effectiveKey,
       operationType,
       cost,
       creditsUsed: Number(row.credits_used),

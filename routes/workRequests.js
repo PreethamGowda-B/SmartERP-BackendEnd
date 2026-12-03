@@ -271,6 +271,11 @@ function createWorkRequestActionHandler({ db = pool, ensureSchema = ensureWorkRe
         return res.status(409).json({ message: 'This request has no company context and cannot be safely actioned.' });
       }
 
+      if (!['owner', 'admin', 'hr', 'super_admin'].includes(userRole)) {
+        await client.query('ROLLBACK');
+        transactionOpen = false;
+        return res.status(403).json({ message: 'You do not have permission to respond to work requests.' });
+      }
       if (action === 'approve' && request.request_type === 'invoice_discount' && !['owner', 'admin', 'super_admin'].includes(userRole)) {
         await client.query('ROLLBACK');
         transactionOpen = false;

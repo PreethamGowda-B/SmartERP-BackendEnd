@@ -18,6 +18,7 @@ router.post('/', authenticateToken, async (req, res) => {
     ai_summary, browser, device,
   } = req.body;
   const userId = req.user.id;
+  const companyId = req.user.companyId || req.user.company_id || null;
 
   if (type === 'support') {
     return res.status(400).json({ error: 'Create support requests through /api/support/tickets so plan channels and response targets are enforced.' });
@@ -30,14 +31,15 @@ router.post('/', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
       `INSERT INTO feedback (
-        user_id, type, subject, message, page_url,
+        user_id, company_id, type, subject, message, page_url,
         portal, module, page_path, severity, category,
         ai_summary, browser, device
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *`,
       [
         userId,
+        companyId ? String(companyId) : null,
         type || 'general',
         subject || 'No Subject',
         message,
@@ -65,10 +67,10 @@ router.post('/', authenticateToken, async (req, res) => {
     if (err.message && err.message.includes('column')) {
       try {
         const fallback = await pool.query(
-          `INSERT INTO feedback (user_id, type, subject, message, page_url)
-           VALUES ($1, $2, $3, $4, $5)
+          `INSERT INTO feedback (user_id, company_id, type, subject, message, page_url)
+           VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING *`,
-          [userId, type || 'general', subject || 'No Subject', message, page_url || pageUrl || '']
+          [userId, companyId ? String(companyId) : null, type || 'general', subject || 'No Subject', message, page_url || pageUrl || '']
         );
         return res.status(201).json({
           success: true,

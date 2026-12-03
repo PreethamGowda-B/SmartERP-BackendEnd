@@ -15,6 +15,7 @@
 'use strict';
 
 const { pool } = require('../db');
+const { storage } = require('../middleware/als');
 const { redisClient } = require('../utils/redis');
 const { createNotification } = require('../utils/notificationHelpers');
 const auditService = require('./auditService');
@@ -45,6 +46,7 @@ async function evaluateGeofences() {
   _running = true;
 
   try {
+    return await storage.run({ isWebRequest: false, bypassRls: true, role: 'system' }, async () => {
     // Section 4: Only fetch jobs where:
     //   - employee_status = 'accepted' (not 'arrived', not 'assigned')
     //   - arrived_at IS NULL (stop tracking once arrived)
@@ -96,6 +98,7 @@ async function evaluateGeofences() {
         console.error(`Geofence row error for job ${row.job_id}:`, rowErr.message);
       }
     }
+    });
   } catch (err) {
     console.error('Geofence evaluation error:', err.message);
   } finally {

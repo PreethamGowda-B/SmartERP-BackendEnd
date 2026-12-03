@@ -391,7 +391,9 @@ router.post('/signup', [
     // Check verified OTP within 15 minutes
     const otpCheck = await pool.query(
       `SELECT id FROM email_otps
-       WHERE email = $1
+       WHERE LOWER(email) = LOWER($1)
+         AND account_type = 'customer'
+         AND purpose = 'email_verification'
          AND used = TRUE
          AND created_at > NOW() - INTERVAL '15 minutes'
        LIMIT 1`,
@@ -914,14 +916,14 @@ router.post('/onboarding', [
       }
     }
 
-    // Update customer
+    // Update customer only if not already linked to a company
     const updateResult = await pool.query(
-      `UPDATE customers SET company_id = $1, phone = $2 WHERE id = $3 RETURNING *`,
+      `UPDATE customers SET company_id = $1, phone = $2 WHERE id = $3 AND company_id IS NULL RETURNING *`,
       [companyId, phone || null, payload.id]
     );
 
     if (updateResult.rows.length === 0) {
-      return res.status(404).json({ message: 'Customer not found' });
+      return res.status(409).json({ message: 'Customer account not found or already onboarded to a company.' });
     }
 
     const customer = updateResult.rows[0];

@@ -149,10 +149,14 @@ router.post('/', loadPlan, checkPlanLimit('job'), [
     }
   }
 
-  // Ensure companyId is a valid integer matching companies.id (or default 1)
-  let resolvedCompanyId = rawCompanyId ? parseInt(rawCompanyId, 10) : null;
-  if (!resolvedCompanyId || isNaN(resolvedCompanyId)) {
-    resolvedCompanyId = 1;
+  // Ensure companyId is present and valid (never fall back to company 1)
+  const resolvedCompanyId = rawCompanyId ? parseInt(rawCompanyId, 10) : NaN;
+  if (!Number.isInteger(resolvedCompanyId) || resolvedCompanyId <= 0) {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      error: 'Company context is missing or invalid. Please complete company onboarding.',
+    });
   }
   const companyId = resolvedCompanyId;
   const customerId = resolvedCustomerId || rawCustomerId;

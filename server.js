@@ -191,6 +191,17 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 
+const compression = require("compression");
+app.use(compression({
+  filter: (req, res) => {
+    const p = req.path || "";
+    if (p.includes("/sse") || p.endsWith("/events") || p.includes("/agent/stream")) {
+      return false;
+    }
+    return compression.filter(req, res);
+  },
+}));
+
 // Authenticated portal data must never be served from a browser, proxy, or CDN
 // cache. A cached pre-update empty list can otherwise replace the live page
 // state until the user reloads.

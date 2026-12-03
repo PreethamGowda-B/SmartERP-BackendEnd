@@ -52,7 +52,7 @@ async function runDailyAttendanceProcessing(now = new Date()) {
   const startedAt = Date.now();
   try {
     return await storage.run({ isWebRequest: false, bypassRls: true, role: 'system' }, async () => {
-    const companies = await pool.query('SELECT id FROM companies ORDER BY id');
+    const companies = await pool.query("SELECT id FROM companies WHERE COALESCE(status, 'active') = 'active' ORDER BY id");
     const results = [];
     for (const { id: companyId } of companies.rows) {
       // Company policies currently default to IST. The policy service resolves
@@ -89,10 +89,10 @@ async function runDailyAttendanceProcessing(now = new Date()) {
 }
 
 function startDailyAttendanceProcessor() {
-  // Tick every minute so a transient process/database failure is retried on
-  // the next tick, with startup recovery and transactional idempotency intact.
+  // Tick every 5 minutes so transient failures retry promptly without saturating
+  // the primary DB pool across all companies every 60 seconds.
   if (_attendanceTask) return;
-  _attendanceTask = cron.schedule('* * * * *', () => {
+  _attendanceTask = cron.schedule('*/5 * * * *', () => {
     void runWithPostgresAdvisoryLock('daily-attendance', async () => {
       try { return await runDailyAttendanceProcessing(); }
       catch (error) {

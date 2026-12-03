@@ -148,25 +148,73 @@ router.get('/dashboard', async (req, res) => {
 });
 
 // ─── GET /api/admin/companies ──────────────────────────────────────────────
-// List all companies with owner info and subscription status
+// List all companies with owner info, subscription status, and grouped HR/Employee/Customer accounts
 router.get('/companies', async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT 
-        c.*, 
-        u.name as owner_name, 
-        u.email as owner_email,
-        p.name as plan_name
-      FROM companies c
-      LEFT JOIN users u ON c.owner_id = u.id
-      LEFT JOIN plans p ON c.plan_id = p.id
-      WHERE COALESCE(c.status, 'active') != 'deleted'
-      ORDER BY c.created_at DESC
-    `);
-    res.json(result.rows.map(row => ({
-      ...row,
-      plan_name: getPlan(row.plan_id)?.name || (row.plan_id == null ? null : `Unmapped plan (${row.plan_id})`)
-    })));
+    const [companiesRes, staffRes, customersRes] = await Promise.all([
+      pool.query(`
+        SELECT 
+          c.*, 
+          u.name as owner_name, 
+          u.email as owner_email,
+          p.name as plan_name
+        FROM companies c
+        LEFT JOIN users u ON c.owner_id = u.id
+        LEFT JOIN plans p ON c.plan_id = p.id
+        WHERE COALESCE(c.status, 'active') != 'deleted'
+        ORDER BY c.created_at DESC
+      `),
+      pool.query(`
+        SELECT id, company_id, name, email, phone, role, position, department,
+               COALESCE(is_active, TRUE) AS is_active, created_at
+        FROM users
+        WHERE company_id IS NOT NULL
+          AND (is_deleted IS NULL OR is_deleted = FALSE)
+          AND role != 'super_admin'
+        ORDER BY created_at DESC
+      `),
+      pool.query(`
+        SELECT id, company_id, name, email, phone,
+               COALESCE(is_verified, FALSE) AS is_verified, created_at
+        FROM customers
+        WHERE company_id IS NOT NULL
+        ORDER BY created_at DESC
+      `).catch(() => ({ rows: [] })),
+    ]);
+
+    const staffByCompany = new Map();
+    for (const s of staffRes.rows) {
+      const key = String(s.company_id);
+      if (!staffByCompany.has(key)) staffByCompany.set(key, []);
+      staffByCompany.get(key).push(s);
+    }
+
+    const customersByCompany = new Map();
+    for (const cust of customersRes.rows) {
+      const key = String(cust.company_id);
+      if (!customersByCompany.has(key)) customersByCompany.set(key, []);
+      customersByCompany.get(key).push(cust);
+    }
+
+    res.json(companiesRes.rows.map(row => {
+      const key = String(row.id);
+      const staff = staffByCompany.get(key) || [];
+      const customers = customersByCompany.get(key) || [];
+      const hrAccounts = staff.filter(u => String(u.role || '').toLowerCase() === 'hr');
+      const employees = staff.filter(u => !['owner', 'hr', 'super_admin'].includes(String(u.role || '').toLowerCase()));
+      return {
+        ...row,
+        plan_name: getPlan(row.plan_id)?.name || (row.plan_id == null ? null : `Unmapped plan (${row.plan_id})`),
+        hr_accounts: hrAccounts,
+        employees,
+        customers,
+        counts: {
+          hr: hrAccounts.length,
+          employees: employees.length,
+          customers: customers.length,
+        },
+      };
+    }));
   } catch (err) {
     console.error('❌ Error fetching companies:', err);
     res.status(500).json({ message: 'Server error fetching companies' });
@@ -399,7 +447,7 @@ router.post('/announcements', async (req, res) => {
 router.get('/companies/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    const [companyRes, usersRes, planRes] = await Promise.all([
+    const [companyRes, usersRes, customersRes, planRes] = await Promise.all([
       pool.query(`
         SELECT c.*, u.name as owner_name, u.email as owner_email, u.phone as owner_phone,
                p.name as plan_name
@@ -409,8 +457,18 @@ router.get('/companies/:id', async (req, res) => {
         WHERE c.id = $1
       `, [id]),
       pool.query(`
-        SELECT id, name, email, role, created_at FROM users WHERE company_id = $1 ORDER BY created_at DESC
-      `, [id]),
+        SELECT id, name, email, phone, role, position, department, COALESCE(is_active, TRUE) AS is_active, created_at
+        FROM users
+        WHERE company_id::text = $1::text
+          AND (is_deleted IS NULL OR is_deleted = FALSE)
+        ORDER BY created_at DESC
+      `, [String(id)]),
+      pool.query(`
+        SELECT id, name, email, phone, COALESCE(is_verified, FALSE) AS is_verified, created_at
+        FROM customers
+        WHERE company_id::text = $1::text
+        ORDER BY created_at DESC
+      `, [String(id)]).catch(() => ({ rows: [] })),
       pool.query(`SELECT * FROM plans ORDER BY id`)
     ]);
 
@@ -426,6 +484,7 @@ router.get('/companies/:id', async (req, res) => {
     res.json({
       company,
       users: usersRes.rows,
+      customers: customersRes.rows,
       plans
     });
   } catch (err) {

@@ -89,8 +89,9 @@ function logFromRequest(req, err, meta = {}) {
 // ─── Retention: purge errors older than 30 days ───────────────────────────────
 async function purgeOldErrors() {
   try {
-    const result = await pool.query(
-      `DELETE FROM error_logs WHERE created_at < NOW() - INTERVAL '30 days'`
+    const { storage } = require('../middleware/als');
+    const result = await storage.run({ isWebRequest: false, bypassRls: true, role: 'system' }, () =>
+      pool.query(`DELETE FROM error_logs WHERE created_at < NOW() - INTERVAL '30 days'`)
     );
     if (result.rowCount > 0) {
       console.log(`🧹 Error log retention: purged ${result.rowCount} old entries`);

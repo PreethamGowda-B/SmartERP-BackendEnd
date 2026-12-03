@@ -1380,6 +1380,18 @@ const handleJobAccept = async (req, res) => {
       }
 
       const companyId = req.user.companyId || req.user.company_id;
+      if (!companyId) {
+        return res.status(401).json({ message: 'Unauthorized: Missing company context.' });
+      }
+
+      // Verify target employee belongs to this company before reassigning
+      const empRes = await pool.query(
+        `SELECT id FROM users WHERE id::text = $1::text AND company_id::text = $2::text AND (is_deleted IS NULL OR is_deleted = FALSE)`,
+        [String(new_employee_id), String(companyId)]
+      );
+      if (empRes.rows.length === 0) {
+        return res.status(404).json({ message: 'Target employee not found in your company.' });
+      }
 
       // Fetch existing job
       const curRes = await pool.query(

@@ -98,6 +98,10 @@ router.post(
     }
 
     try {
+        const companyId = req.user?.companyId;
+        if (!companyId) {
+            return res.status(401).json({ message: 'Not authenticated or no company associated' });
+        }
         const {
             name, description, quantity, category, unit, min_quantity,
             supplier_name, supplier_contact, supplier_email

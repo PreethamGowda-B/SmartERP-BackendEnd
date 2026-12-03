@@ -33,6 +33,7 @@ router.use('/documents', authenticateCustomer, require('./documents'));
 // Mounted here so /api/customer/validate-company works without /auth prefix
 router.get('/validate-company', async (req, res) => {
   const { pool } = require('../../db');
+  const { storage } = require('../../middleware/als');
   const { code } = req.query;
 
   if (!code) {
@@ -40,9 +41,11 @@ router.get('/validate-company', async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
-      'SELECT company_name FROM companies WHERE company_id = $1',
-      [code]
+    const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
+      pool.query(
+        'SELECT company_name FROM companies WHERE company_id = $1',
+        [String(code).trim()]
+      )
     );
 
     if (result.rows.length === 0) {

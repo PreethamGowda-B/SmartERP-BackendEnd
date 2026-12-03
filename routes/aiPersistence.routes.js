@@ -166,6 +166,7 @@ function createConversationTurnMiddleware({ repo = repository, ready = schemaIsR
       });
 
       const originalJson = res.json.bind(res);
+      const originalEnd = res.end.bind(res);
       let completed = false;
       res.once('close', () => {
         if (!res.writableFinished && !completed) {
@@ -173,6 +174,17 @@ function createConversationTurnMiddleware({ repo = repository, ready = schemaIsR
           void repo.failTurn({ conversationId: req.body.conversationId, ...who, requestKey, code: 'AI_RESPONSE_CONNECTION_CLOSED' }).catch(() => {});
         }
       });
+      res.end = (...args) => {
+        if (!completed) {
+          completed = true;
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            void repo.completeTurn({ conversationId: req.body.conversationId, ...who, requestKey, response: { streamed: true } }).catch(() => {});
+          } else {
+            void repo.failTurn({ conversationId: req.body.conversationId, ...who, requestKey, code: `HTTP_${res.statusCode}` }).catch(() => {});
+          }
+        }
+        return originalEnd(...args);
+      };
       res.json = (body) => {
         if (completed) return res;
         completed = true;

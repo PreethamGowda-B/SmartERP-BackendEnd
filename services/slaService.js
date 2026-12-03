@@ -18,6 +18,7 @@
 'use strict';
 
 const { pool } = require('../db');
+const { storage } = require('../middleware/als');
 const auditService = require('./auditService');
 const { runWithPostgresAdvisoryLock } = require('../utils/scheduledTaskLock');
 
@@ -259,8 +260,10 @@ async function executeSlaPass() {
   if (_slaRunning) return;
   _slaRunning = true;
   try {
-    await checkAcceptanceBreaches();
-    await checkCompletionBreaches();
+    await storage.run({ isWebRequest: false, bypassRls: true, role: 'system' }, async () => {
+      await checkAcceptanceBreaches();
+      await checkCompletionBreaches();
+    });
   } catch (err) {
     console.error('SLA execution pass error:', err.message);
   } finally {

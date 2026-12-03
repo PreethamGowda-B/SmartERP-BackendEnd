@@ -99,25 +99,27 @@ router.get('/', authenticateToken, async (req, res) => {
               COALESCE(to_jsonb(j)->>'customer_name', c.name, '') AS customer_name
        FROM jobs j
        LEFT JOIN customers c ON c.id::text = j.customer_id::text
-       WHERE (j.company_id::text = $1::text OR j.company_id = $2)
+       WHERE j.company_id::text = $1::text
        ORDER BY j.created_at DESC LIMIT 10`,
-      [companyId.toString(), parseInt(companyId, 10) || 1]
+      [String(companyId)]
     ).catch(() => ({ rows: [] }));
 
     // 9. Recent System Activities / Audit Trail (Latest 10)
     const activitiesRes = await pool.query(
       `SELECT id, user_id, action, details, created_at
        FROM activities
+       WHERE company_id::text = $1::text
        ORDER BY created_at DESC LIMIT 10`,
+      [String(companyId)]
     ).catch(() => ({ rows: [] }));
 
     // 10. Recent Material Requests / Inventory Movements (Latest 5)
     const inventoryRes = await pool.query(
       `SELECT id, item_name, quantity, status, requested_by, created_at
        FROM material_requests
-       WHERE (company_id::text = $1::text OR company_id = $2)
+       WHERE company_id::text = $1::text
        ORDER BY created_at DESC LIMIT 5`,
-      [companyId.toString(), parseInt(companyId, 10) || 1]
+      [String(companyId)]
     ).catch(() => ({ rows: [] }));
 
     const activeJobsTotal = jobsRes.rows.reduce((sum, r) => sum + parseInt(r.count || 1), 0);

@@ -258,54 +258,60 @@ passport.use(
             await pool.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
           } else if (role === 'employee') {
             if (!company_code) {
-              const err = new Error('Valid company invitation code is required for employee registration');
-              err.code = 'COMPANY_CODE_REQUIRED';
-              return done(err, null);
-            }
-
-            const { validateCompanyCode } = require('../utils/companyIdGenerator');
-            const validation = await validateCompanyCode(company_code);
-            if (!validation.valid) {
-              const err = new Error('Invalid company code');
-              err.code = 'INVALID_COMPANY_CODE';
-              return done(err, null);
-            }
-
-            companyId = validation.company.id;
-            companyCode = validation.company.company_id;
-            console.log(`✅ Google employee ${email} validated for company ${companyCode}`);
-
-            const seatClient = await pool.connect();
-            try {
-              await seatClient.query('BEGIN');
-              await seatClient.query("SELECT pg_advisory_xact_lock(hashtext($1 || $2))", ['employee_seats_', String(companyId)]);
-              const planCheck = await seatClient.query(
-                `SELECT c.plan_id, (SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'employee') AS current_count
-                 FROM companies c WHERE c.id = $1 FOR UPDATE`, [companyId]
-              );
-              if (!planCheck.rows.length) throw new Error('Company not found');
-              const employeeLimit = getPlan(planCheck.rows[0].plan_id)?.employeeLimit;
-              if (employeeLimit === undefined) {
-                throw new Error('Company subscription plan is unavailable');
-              }
-              if (employeeLimit !== null && Number(planCheck.rows[0].current_count) >= employeeLimit) {
-                await seatClient.query('ROLLBACK');
-                const err = new Error('Employee limit reached for this company plan');
-                err.code = 'PLAN_LIMIT_REACHED';
-                return done(err, null);
-              }
-              const insertResult = await seatClient.query(
+              // First-time Google employee without an invite code: create unlinked employee
+              // so /auth/callback routes them to the /employee/onboarding wizard.
+              const insertResult = await pool.query(
                 `INSERT INTO users (name, email, google_id, role, company_id, company_code, created_at)
-                 VALUES ($1, $2, $3, 'employee', $4, $5, NOW()) RETURNING *`,
-                [name, email, googleId, companyId, companyCode]
+                 VALUES ($1, $2, $3, 'employee', NULL, NULL, NOW()) RETURNING *`,
+                [name, email, googleId]
               );
               user = insertResult.rows[0];
-              await seatClient.query('COMMIT');
-            } catch (seatError) {
-              await seatClient.query('ROLLBACK').catch(() => {});
-              throw seatError;
-            } finally {
-              seatClient.release();
+              console.log(`✅ Created unlinked Google employee ${email} for onboarding wizard`);
+            } else {
+              const { validateCompanyCode } = require('../utils/companyIdGenerator');
+              const validation = await validateCompanyCode(company_code);
+              if (!validation.valid) {
+                const err = new Error('Invalid company code');
+                err.code = 'INVALID_COMPANY_CODE';
+                return done(err, null);
+              }
+
+              companyId = validation.company.id;
+              companyCode = validation.company.company_id;
+              console.log(`✅ Google employee ${email} validated for company ${companyCode}`);
+
+              const seatClient = await pool.connect();
+              try {
+                await seatClient.query('BEGIN');
+                await seatClient.query("SELECT pg_advisory_xact_lock(hashtext($1 || $2))", ['employee_seats_', String(companyId)]);
+                const planCheck = await seatClient.query(
+                  `SELECT c.plan_id, (SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'employee') AS current_count
+                   FROM companies c WHERE c.id = $1 FOR UPDATE`, [companyId]
+                );
+                if (!planCheck.rows.length) throw new Error('Company not found');
+                const employeeLimit = getPlan(planCheck.rows[0].plan_id)?.employeeLimit;
+                if (employeeLimit === undefined) {
+                  throw new Error('Company subscription plan is unavailable');
+                }
+                if (employeeLimit !== null && Number(planCheck.rows[0].current_count) >= employeeLimit) {
+                  await seatClient.query('ROLLBACK');
+                  const err = new Error('Employee limit reached for this company plan');
+                  err.code = 'PLAN_LIMIT_REACHED';
+                  return done(err, null);
+                }
+                const insertResult = await seatClient.query(
+                  `INSERT INTO users (name, email, google_id, role, company_id, company_code, created_at)
+                   VALUES ($1, $2, $3, 'employee', $4, $5, NOW()) RETURNING *`,
+                  [name, email, googleId, companyId, companyCode]
+                );
+                user = insertResult.rows[0];
+                await seatClient.query('COMMIT');
+              } catch (seatError) {
+                await seatClient.query('ROLLBACK').catch(() => {});
+                throw seatError;
+              } finally {
+                seatClient.release();
+              }
             }
           }
         }

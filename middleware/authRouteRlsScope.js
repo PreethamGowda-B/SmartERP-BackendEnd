@@ -36,6 +36,7 @@ const STAFF_IDENTITY_LOOKUP_ROUTES = new Map([
   ['/refresh', new Set(['POST'])],
   ['/logout', new Set(['POST'])],
   ['/validate-company', new Set(['POST'])],
+  ['/set-cookie', new Set(['POST'])],
   // This temporary-token onboarding route validates a company code and links
   // an authenticated identity whose tenant is not established yet.
   ['/employee/onboarding', new Set(['POST'])],

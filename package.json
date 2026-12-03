@@ -21,6 +21,7 @@
     "bcrypt": "^6.0.0",
     "bullmq": "^5.41.3",
     "cloudinary": "^2.11.0",
+    "compression": "^1.8.2",
     "cookie-parser": "^1.4.6",
     "cors": "^2.8.5",
     "dotenv": "^16.6.1",

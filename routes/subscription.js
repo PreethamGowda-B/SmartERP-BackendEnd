@@ -207,8 +207,8 @@ router.get('/payments', requireOwner, async (req, res) => {
 
 router.post('/validate-coupon', requireOwner, async (req, res) => {
   try {
-    const { code, planId, billingCycle = 'monthly' } = req.body || {};
-    const validation = await validateCouponForPlan({ code, planId, billingCycle }, pool);
+    const { code, couponCode, planId, billingCycle = 'monthly' } = req.body || {};
+    const validation = await validateCouponForPlan({ code: code || couponCode, planId, billingCycle }, pool);
     return res.json(validation);
   } catch (err) {
     return res.status(err.status || 500).json({ valid: false, message: err.message || 'Failed to validate coupon.' });
@@ -352,15 +352,25 @@ router.post('/trial/verify-payment', requireOwner, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ message: 'This company has already used its trial.' });
     }
+    const invoiceNumber = `INV-TRIAL-${new Date().getFullYear()}-${String(companyId).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
     await recordCapturedSubscriptionPayment(client, {
       companyId, purpose: 'trial_activation', planId: 3, billingCycle: 'trial',
       orderId, paymentId, amountPaise: 100, currency: 'INR', providerStatus: payment.status,
-      providerPayload: { orderId, paymentId, status: payment.status, captured: payment.captured }
+      providerPayload: {
+        orderId,
+        paymentId,
+        status: payment.status,
+        captured: payment.captured,
+        invoiceNumber,
+        originalPaise: 100,
+        discountPaise: 0,
+      }
     });
-    await client.query(
+    const trialUpdate = await client.query(
       `UPDATE companies SET plan_id = 3, subscription_status = 'trial', is_on_trial = TRUE,
        trial_started_at = NOW(), trial_ends_at = NOW() + INTERVAL '30 days',
-       subscription_expires_at = NOW() + INTERVAL '30 days', updated_at = NOW() WHERE id = $1`,
+       subscription_expires_at = NOW() + INTERVAL '30 days', updated_at = NOW() WHERE id = $1
+       RETURNING company_name, trial_ends_at, subscription_expires_at`,
       [companyId]
     );
     const metadata = JSON.stringify({ razorpay_payment_id: paymentId, razorpay_order_id: orderId, amount_paise: 100, currency: 'INR', duration_days: 30, verified: true });
@@ -374,7 +384,58 @@ router.post('/trial/verify-payment', requireOwner, async (req, res) => {
     );
     await client.query('COMMIT');
     invalidatePlanCache(companyId);
-    return res.json({ ok: true, success: true, plan: { id: 3, name: getPlan(3).name, is_trial: true }, trial_days: 30 });
+
+    const catalogPlan = getPlan(3);
+    const companyRow = trialUpdate.rows[0] || {};
+    const expiryDate = companyRow.trial_ends_at || companyRow.subscription_expires_at || new Date(Date.now() + 30 * 86400000).toISOString();
+    const invoicePayload = {
+      invoiceNumber,
+      companyName: companyRow.company_name || null,
+      ownerName: req.user.name || 'Owner',
+      ownerEmail: req.user.email || '',
+      planName: `${catalogPlan.name} (30-Day Trial)`,
+      billingCycle: 'trial',
+      originalAmount: 1,
+      discountAmount: 0,
+      amountPaid: 1,
+      couponCode: null,
+      paymentId,
+      orderId,
+      paidAt: new Date().toISOString(),
+      expiryDate,
+    };
+
+    try {
+      const { sendSubscriptionInvoiceEmail } = require('../services/emailNotificationService');
+      if (invoicePayload.ownerEmail) {
+        sendSubscriptionInvoiceEmail({
+          ownerEmail: invoicePayload.ownerEmail,
+          ownerName: invoicePayload.ownerName,
+          companyName: invoicePayload.companyName,
+          planName: invoicePayload.planName,
+          billingCycle: 'trial',
+          amount: 1,
+          invoiceNumber,
+          paymentId,
+          orderId,
+          expiryDate,
+        }).catch((e) => console.error('Error sending trial invoice email:', e.message));
+      }
+    } catch {}
+
+    return res.json({
+      ok: true,
+      success: true,
+      plan: {
+        id: 3,
+        name: catalogPlan.name,
+        is_trial: true,
+        features: catalogPlan.features,
+        employee_limit: catalogPlan.employeeLimit,
+      },
+      invoice: invoicePayload,
+      trial_days: 30,
+    });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('[Trial] Activation transaction failed:', err.message);
@@ -393,7 +454,8 @@ router.post('/trial/verify-payment', requireOwner, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/create-order', requireOwner, async (req, res) => {
   try {
-    const { planId, billingCycle = 'monthly', couponCode = null } = req.body;
+    const { planId, billingCycle = 'monthly', couponCode = null, code = null } = req.body;
+    const rawCoupon = couponCode || code;
     const companyId = req.user.companyId;
     const userId = req.user.id || req.user.userId;
 
@@ -417,9 +479,9 @@ router.post('/create-order', requireOwner, async (req, res) => {
     const originalPaise = getPricePaise(planId, billingCycle);
     let amountPaise = originalPaise;
     let appliedCoupon = null;
-    if (couponCode && String(couponCode).trim()) {
+    if (rawCoupon && String(rawCoupon).trim()) {
       try {
-        appliedCoupon = await validateCouponForPlan({ code: couponCode, planId, billingCycle }, pool);
+        appliedCoupon = await validateCouponForPlan({ code: rawCoupon, planId, billingCycle }, pool);
         amountPaise = appliedCoupon.finalPaise;
       } catch (cErr) {
         return res.status(cErr.status || 400).json({ message: cErr.message || 'Invalid coupon code.' });

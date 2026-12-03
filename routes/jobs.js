@@ -197,7 +197,6 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
     const limit = parseInt(req.query.limit) || 100;
     const offset = (page - 1) * limit;
 
-    let countResult;
     const userRole = (req.user.role || 'employee').toLowerCase();
     const companyId = req.user.companyId || req.user.company_id;
 
@@ -217,9 +216,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
         j.company_id::text = $1
         AND (j.source IS NULL OR j.source != 'customer' OR j.approval_status = 'approved')
       `;
-      countResult = await pool.query(`SELECT COUNT(DISTINCT j.id) FROM jobs j WHERE ${ownerWhere}`, [String(companyId)]);
       result = await pool.query(
-        `SELECT * FROM (
+        `SELECT sub.*, COUNT(*) OVER() AS _total_count FROM (
            SELECT DISTINCT ON (j.id) j.*, u.email as employee_email, u.name as employee_name,
                   inv.id AS invoice_id, inv.invoice_number, inv.status AS invoice_status,
                   inv.viewed_at AS invoice_viewed_at, inv.downloaded_at AS invoice_downloaded_at,
@@ -253,12 +251,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
         AND (j.source IS NULL OR j.source != 'customer' OR j.approval_status = 'approved')
         AND (j.status NOT IN ('cancelled') OR j.assigned_to::text = $2)
       `;
-      countResult = await pool.query(
-        `SELECT COUNT(DISTINCT j.id) FROM jobs j WHERE ${empWhere}`,
-        [String(companyId), userId]
-      );
       result = await pool.query(
-        `SELECT * FROM (
+        `SELECT sub.*, COUNT(*) OVER() AS _total_count FROM (
            SELECT DISTINCT ON (j.id) j.*, u.name as assigned_employee_name,
                   inv.id AS invoice_id, inv.invoice_number, inv.status AS invoice_status,
                   NULL AS invoice_total_amount,
@@ -280,9 +274,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
         j.company_id::text = $1
         AND (j.source IS NULL OR j.source != 'customer' OR j.approval_status = 'approved')
       `;
-      countResult = await pool.query(`SELECT COUNT(DISTINCT j.id) FROM jobs j WHERE ${staffWhere}`, [String(companyId)]);
       result = await pool.query(
-        `SELECT * FROM (
+        `SELECT sub.*, COUNT(*) OVER() AS _total_count FROM (
            SELECT DISTINCT ON (j.id) j.*, u.email as employee_email, u.name as employee_name,
                   inv.id AS invoice_id, inv.invoice_number, inv.status AS invoice_status,
                   inv.viewed_at AS invoice_viewed_at, inv.downloaded_at AS invoice_downloaded_at,
@@ -299,7 +292,7 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
       );
     }
 
-    const total = parseInt(countResult.rows[0].count);
+    const total = result.rows.length > 0 ? parseInt(result.rows[0]._total_count || 0, 10) : 0;
     logger.debug("Jobs query executed", { count: result.rows.length, total, role: req.user.role, companyId: req.user.companyId });
 
     const rows = result.rows.map((r) => {

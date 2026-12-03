@@ -280,14 +280,18 @@ function start() {
     void runWithPostgresAdvisoryLock('sla-evaluation', executeSlaPass);
   }, CHECK_INTERVAL_MS);
 
-  // Run immediately on start
-  void runWithPostgresAdvisoryLock('sla-evaluation', executeSlaPass);
+  // Stagger initial runs 40s / 60s after boot so startup doesn't contend with HTTP bursts
+  setTimeout(() => {
+    if (_slaTimer) void runWithPostgresAdvisoryLock('sla-evaluation', executeSlaPass);
+  }, 40_000).unref?.();
 
   // Section 9: Audit log retention — run once per day
   _retentionTimer = setInterval(() => {
     void runWithPostgresAdvisoryLock('sla-audit-retention', purgeOldAuditLogs);
   }, RETENTION_INTERVAL_MS);
-  void runWithPostgresAdvisoryLock('sla-audit-retention', purgeOldAuditLogs);
+  setTimeout(() => {
+    if (_retentionTimer) void runWithPostgresAdvisoryLock('sla-audit-retention', purgeOldAuditLogs);
+  }, 60_000).unref?.();
 }
 
 function stop() {

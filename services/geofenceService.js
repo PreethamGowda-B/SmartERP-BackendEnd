@@ -163,8 +163,10 @@ function start() {
   _timer = setInterval(() => {
     void runWithPostgresAdvisoryLock('geofence-evaluation', evaluateGeofences);
   }, POLL_INTERVAL_MS);
-  // Run immediately on start
-  void runWithPostgresAdvisoryLock('geofence-evaluation', evaluateGeofences);
+  // Stagger initial run 20s after boot so startup doesn't contend with attendance/HTTP
+  setTimeout(() => {
+    if (_timer) void runWithPostgresAdvisoryLock('geofence-evaluation', evaluateGeofences);
+  }, 20_000).unref?.();
 }
 
 function stop() {

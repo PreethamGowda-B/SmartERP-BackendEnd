@@ -27,10 +27,11 @@ function recordDbStage(stage, durationMs, details = {}) {
     return;
   }
 
-  // Connection pool contention alert: emitted when pool checkout is genuinely slow
-  // (duration exceeds threshold and is not an initial single-client connection establishment)
-  const isColdStartupConnect = pool.totalCount <= 1 && pool.waitingCount === 0;
-  if (stage === "pool_acquire" && durationMs >= POOL_ACQUIRE_WARN_MS && !isColdStartupConnect) {
+  // Connection pool contention alert: emitted when requests actually wait in the
+  // pool queue or when checkout takes >= 2000ms (avoids false positives during lazy
+  // ~1s TCP/SSL connection warm-up when pool.waitingCount === 0).
+  const isLazyConnectionWarmup = pool.waitingCount === 0 && durationMs < 2000;
+  if (stage === "pool_acquire" && durationMs >= POOL_ACQUIRE_WARN_MS && !isLazyConnectionWarmup) {
     logger.warn("Database connection pool contention detected", {
       type: "pool_contention",
       acquireDurationMs: duration,

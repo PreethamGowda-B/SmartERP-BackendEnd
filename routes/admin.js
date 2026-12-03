@@ -1462,6 +1462,49 @@ router.post('/payments/:id/refund', async (req, res) => {
   });
 });
 
+// ─── Subscription Coupon Management (Super Admin) ────────────────────────────
+const couponService = require('../services/couponService');
+
+router.get('/coupons', async (req, res) => {
+  try {
+    const coupons = await couponService.listCoupons(pool);
+    return res.json({ success: true, coupons });
+  } catch (err) {
+    console.error('[Admin coupons] List failed:', err.message);
+    return res.status(err.status || 500).json({ message: err.message || 'Failed to load coupons.' });
+  }
+});
+
+router.post('/coupons', async (req, res) => {
+  try {
+    const coupon = await couponService.createCoupon({
+      ...req.body,
+      createdBy: req.user?.email || req.user?.id || 'super_admin',
+    }, pool);
+    return res.status(201).json({ success: true, coupon });
+  } catch (err) {
+    return res.status(err.status || 500).json({ message: err.message || 'Failed to create coupon.' });
+  }
+});
+
+router.patch('/coupons/:code/toggle', async (req, res) => {
+  try {
+    const coupon = await couponService.toggleCoupon(req.params.code, req.body?.isActive, pool);
+    return res.json({ success: true, coupon });
+  } catch (err) {
+    return res.status(err.status || 500).json({ message: err.message || 'Failed to update coupon.' });
+  }
+});
+
+router.delete('/coupons/:code', async (req, res) => {
+  try {
+    const result = await couponService.deleteCoupon(req.params.code, pool);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.status || 500).json({ message: err.message || 'Failed to delete coupon.' });
+  }
+});
+
 module.exports = router;
 
 

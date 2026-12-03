@@ -70,11 +70,17 @@ class EventMessagingService {
       }
 
       // 3. Insert initial Job ERP Card Message
+      const receiverId = (assignedEmployeeId && String(assignedEmployeeId) !== "null" && String(assignedEmployeeId) !== "undefined")
+        ? String(assignedEmployeeId)
+        : (customerId && String(customerId) !== "null" && String(customerId) !== "undefined")
+          ? String(customerId)
+          : String(ownerId);
+
       await client.query(
         `INSERT INTO messages 
-         (conversation_id, sender_id, company_id, message, content, message_type, erp_record_type, erp_record_id, created_at)
-         VALUES ($1, $2::uuid, $3, $4, $4, 'erp_card', 'job', $5, NOW())`,
-        [convId, String(ownerId), tenantId, `📋 Job Created: ${title}`, String(jobId)]
+         (conversation_id, sender_id, company_id, message, content, message_type, erp_record_type, erp_record_id, receiver_id, created_at)
+         VALUES ($1, $2::uuid, $3, $4, $4, 'erp_card', 'job', $5, $6::uuid, NOW())`,
+        [convId, String(ownerId), tenantId, `📋 Job Created: ${title}`, String(jobId), receiverId]
       );
 
       await client.query("COMMIT");

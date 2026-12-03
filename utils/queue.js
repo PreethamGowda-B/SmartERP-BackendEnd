@@ -48,7 +48,7 @@ async function enqueueNotification(data) {
     backoff: { type: 'exponential', delay: 1000 },
   };
   if (data.idempotency_key) {
-    opts.jobId = String(data.idempotency_key);
+    opts.jobId = String(data.idempotency_key).replace(/:/g, '_');
   }
   return notificationQueue.add('send', data, opts);
 }
@@ -68,7 +68,7 @@ async function enqueueCompanyNotification(data) {
     backoff: { type: 'exponential', delay: 1000 },
   };
   if (data.idempotency_key) {
-    opts.jobId = `comp:${String(data.idempotency_key)}`;
+    opts.jobId = `comp_${String(data.idempotency_key).replace(/:/g, '_')}`;
   }
   return notificationQueue.add('send', { ...data, isCompanyNotification: true }, opts);
 }

@@ -9,6 +9,7 @@ const { authenticateToken } = require('../middleware/authMiddleware');
 const { loadPlan, invalidatePlanCache } = require('../middleware/planMiddleware');
 const { SUBSCRIPTION_PLANS, getPlan, getPricePaise, isRazorpayConfigured, verifyCheckoutSignature, paymentMatchesOrder } = require('../services/subscriptionCatalog');
 const { recordPendingSubscriptionPayment, recordCapturedSubscriptionPayment } = require('../services/subscriptionPayments');
+const { validateCouponForPlan, incrementCouponUsage } = require('../services/couponService');
 
 function getRazorpay() {
   if (!isRazorpayConfigured()) return null;
@@ -177,6 +178,11 @@ router.get('/payments', requireOwner, async (req, res) => {
       `SELECT p.id, p.purpose, p.plan_id, p.billing_cycle,
               p.razorpay_order_id, p.razorpay_payment_id, p.amount_paise,
               p.currency, p.status, p.provider_status, p.captured_at, p.created_at,
+              p.provider_payload->>'invoiceNumber' AS invoice_number,
+              p.provider_payload->>'couponCode' AS coupon_code,
+              p.provider_payload->>'discountPaise' AS discount_paise,
+              p.provider_payload->>'originalPaise' AS original_paise,
+              c.company_name,
               COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
                   'payment_id', a.razorpay_payment_id, 'status', a.status,
@@ -186,6 +192,7 @@ router.get('/payments', requireOwner, async (req, res) => {
                 WHERE a.razorpay_order_id = p.razorpay_order_id AND a.company_id = p.company_id
               ), '[]'::jsonb) AS attempts
          FROM subscription_payments p
+         LEFT JOIN companies c ON c.id = p.company_id
         WHERE p.company_id = $1
         ORDER BY p.created_at DESC
         LIMIT 100`,
@@ -195,6 +202,16 @@ router.get('/payments', requireOwner, async (req, res) => {
   } catch (error) {
     console.error('[Subscription] Payment history unavailable:', error.message);
     return res.status(503).json({ message: 'Subscription payment history is unavailable.' });
+  }
+});
+
+router.post('/validate-coupon', requireOwner, async (req, res) => {
+  try {
+    const { code, planId, billingCycle = 'monthly' } = req.body || {};
+    const validation = await validateCouponForPlan({ code, planId, billingCycle }, pool);
+    return res.json(validation);
+  } catch (err) {
+    return res.status(err.status || 500).json({ valid: false, message: err.message || 'Failed to validate coupon.' });
   }
 });
 
@@ -376,7 +393,7 @@ router.post('/trial/verify-payment', requireOwner, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/create-order', requireOwner, async (req, res) => {
   try {
-    const { planId, billingCycle = 'monthly' } = req.body;
+    const { planId, billingCycle = 'monthly', couponCode = null } = req.body;
     const companyId = req.user.companyId;
     const userId = req.user.id || req.user.userId;
 
@@ -397,7 +414,17 @@ router.post('/create-order', requireOwner, async (req, res) => {
       return res.status(404).json({ message: 'Plan not found.' });
     }
 
-    const amountPaise = getPricePaise(planId, billingCycle);
+    const originalPaise = getPricePaise(planId, billingCycle);
+    let amountPaise = originalPaise;
+    let appliedCoupon = null;
+    if (couponCode && String(couponCode).trim()) {
+      try {
+        appliedCoupon = await validateCouponForPlan({ code: couponCode, planId, billingCycle }, pool);
+        amountPaise = appliedCoupon.finalPaise;
+      } catch (cErr) {
+        return res.status(cErr.status || 400).json({ message: cErr.message || 'Invalid coupon code.' });
+      }
+    }
     const amount = amountPaise / 100;
 
     if (amount <= 0) {
@@ -414,7 +441,11 @@ router.post('/create-order', requireOwner, async (req, res) => {
         planId: String(planId),
         purpose: 'plan_purchase',
         billingCycle: String(billingCycle),
-        userId: String(userId)
+        userId: String(userId),
+        expectedAmountPaise: String(amountPaise),
+        originalPaise: String(originalPaise),
+        discountPaise: String(appliedCoupon ? appliedCoupon.discountPaise : 0),
+        couponCode: appliedCoupon ? appliedCoupon.code : '',
       }
     };
 
@@ -430,10 +461,10 @@ router.post('/create-order', requireOwner, async (req, res) => {
       const pending = await client.query(
         `SELECT razorpay_order_id, status FROM subscription_payments
           WHERE company_id = $1 AND purpose = 'plan_purchase' AND plan_id = $2
-            AND billing_cycle = $3 AND status IN ('created', 'authorized')
+            AND billing_cycle = $3 AND amount_paise = $4 AND status IN ('created', 'authorized')
             AND created_at > NOW() - INTERVAL '30 minutes'
           ORDER BY created_at DESC LIMIT 1`,
-        [companyId, Number(planId), billingCycle]
+        [companyId, Number(planId), billingCycle, amountPaise]
       );
       if (pending.rows[0]?.razorpay_order_id) {
         if (pending.rows[0].status === 'authorized') {
@@ -525,7 +556,20 @@ router.post('/verify-payment', requireOwner, async (req, res) => {
       return res.status(400).json({ message: 'Payment order does not match the selected plan.' });
     }
     const verifiedPlanId = planId;
-    if (!paymentMatchesOrder({ order, payment, companyId, purpose: 'plan_purchase', planId, billingCycle, expectedAmountPaise: getPricePaise(planId, billingCycle) })) {
+    const basePaise = getPricePaise(planId, billingCycle);
+    const orderCouponCode = order.notes?.couponCode ? String(order.notes.couponCode).trim().toUpperCase() : '';
+    const persistedOrder = await pool.query(
+      `SELECT amount_paise FROM subscription_payments WHERE razorpay_order_id = $1 AND company_id = $2 LIMIT 1`,
+      [razorpay_order_id, companyId]
+    );
+    const expectedAmountPaise = persistedOrder.rows[0]?.amount_paise != null
+      ? Number(persistedOrder.rows[0].amount_paise)
+      : (orderCouponCode ? Number(order.notes?.expectedAmountPaise || basePaise) : basePaise);
+    const originalPaise = Number(order.notes?.originalPaise || basePaise);
+    const discountPaise = Math.max(0, originalPaise - expectedAmountPaise);
+    const invoiceNumber = `INV-SUB-${new Date().getFullYear()}-${String(companyId).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
+
+    if (!paymentMatchesOrder({ order, payment, companyId, purpose: 'plan_purchase', planId, billingCycle, expectedAmountPaise })) {
       return res.status(400).json({ message: 'Payment is not captured for the expected plan amount.' });
     }
 
@@ -578,10 +622,26 @@ router.post('/verify-payment', requireOwner, async (req, res) => {
       await recordCapturedSubscriptionPayment(dbClient, {
         companyId, purpose: 'plan_purchase', planId: verifiedPlanId, billingCycle,
         orderId: razorpay_order_id, paymentId: razorpay_payment_id,
-        amountPaise: getPricePaise(verifiedPlanId, billingCycle), currency: 'INR',
+        amountPaise: expectedAmountPaise, currency: 'INR',
         providerStatus: payment.status,
-        providerPayload: { orderId: order.id, paymentId: payment.id, status: payment.status, captured: payment.captured }
+        providerPayload: {
+          orderId: order.id,
+          paymentId: payment.id,
+          status: payment.status,
+          captured: payment.captured,
+          invoiceNumber,
+          couponCode: orderCouponCode || null,
+          originalPaise,
+          discountPaise,
+        }
       });
+
+      if (orderCouponCode) {
+        const { storage } = require('../middleware/als');
+        await storage.run({ isWebRequest: false, bypassRls: true, role: 'super_admin' }, () =>
+          incrementCouponUsage(dbClient, orderCouponCode)
+        ).catch((cErr) => console.warn('[Subscription] Coupon increment warning:', cErr.message));
+      }
 
       // 4. Update Company Plan & Subscription Expiry Dates
       logger.business("SUBSCRIPTION_UPDATED", { companyId, planId: verifiedPlanId, billingCycle });
@@ -626,9 +686,28 @@ router.post('/verify-payment', requireOwner, async (req, res) => {
     console.log(`[Subscription] Updating AI Permissions... Invalidating Redis Plan Cache for Company ${companyId}`);
     invalidatePlanCache(companyId);
 
-    const planName = getPlan(verifiedPlanId).name;
+    const catalogPlan = getPlan(verifiedPlanId);
+    const planName = catalogPlan.name;
 
     const durationMs = Date.now() - startTime;
+    const paidAmount = expectedAmountPaise / 100;
+    let invoicePayload = {
+      invoiceNumber,
+      companyName: null,
+      ownerName: req.user.name || 'Owner',
+      ownerEmail: req.user.email || '',
+      planName,
+      billingCycle,
+      originalAmount: originalPaise / 100,
+      discountAmount: discountPaise / 100,
+      amountPaid: paidAmount,
+      couponCode: orderCouponCode || null,
+      paymentId: razorpay_payment_id,
+      orderId: razorpay_order_id,
+      paidAt: new Date().toISOString(),
+      expiryDate: null,
+    };
+
     // 7. Generate Invoice & Email Owner
     try {
       const companyInfo = await pool.query(
@@ -643,8 +722,13 @@ router.post('/verify-payment', requireOwner, async (req, res) => {
         const info = companyInfo.rows[0];
         const ownerEmail = info.owner_email || req.user.email;
         const ownerName = info.owner_name || req.user.name || 'Owner';
-        const invoiceNumber = `INV-SUB-${new Date().getFullYear()}-${String(companyId).padStart(4, '0')}-${Date.now().toString().slice(-4)}`;
-        const paidAmount = billingCycle === 'yearly' ? getPlan(verifiedPlanId).priceYearly : getPlan(verifiedPlanId).priceMonthly;
+        invoicePayload = {
+          ...invoicePayload,
+          companyName: info.company_name,
+          ownerName,
+          ownerEmail,
+          expiryDate: info.subscription_expires_at,
+        };
 
         const { sendSubscriptionInvoiceEmail } = require('../services/emailNotificationService');
         sendSubscriptionInvoiceEmail({
@@ -674,7 +758,13 @@ router.post('/verify-payment', requireOwner, async (req, res) => {
       ok: true,
       success: true,
       message: `Subscription activated successfully! Welcome to SmartERP ${planName}.`,
-      plan: { id: verifiedPlanId, name: planName },
+      plan: {
+        id: verifiedPlanId,
+        name: planName,
+        features: catalogPlan.features,
+        employee_limit: catalogPlan.employeeLimit,
+      },
+      invoice: invoicePayload,
       durationMs
     });
   } catch (err) {

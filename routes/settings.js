@@ -4,6 +4,7 @@ const bcrypt = require('bcrypt');
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
 const { redisClient } = require('../utils/redis');
+const { storage } = require('../middleware/als');
 
 // ─── Ensure optional columns exist ────────────────────────────────────────────
 // companies table has: id, company_id (short code VARCHAR), company_name, owner_id, created_at
@@ -117,42 +118,63 @@ router.put('/profile', authenticateToken, async (req, res) => {
 
 // ─── PUT /api/settings/change-password ───────────────────────────────────────
 router.put('/change-password', authenticateToken, async (req, res) => {
-    try {
-        const userId = req.user.userId || req.user.id;
-        const { currentPassword, newPassword } = req.body;
+    const userId = req.user.userId || req.user.id;
+    const { currentPassword, newPassword } = req.body;
 
-        if (!currentPassword || !newPassword) {
-            return res.status(400).json({ message: 'Both current and new password are required' });
-        }
-        if (typeof newPassword !== 'string' || newPassword.length < 8) {
-            return res.status(400).json({ message: 'New password must be at least 8 characters' });
-        }
-
-        const userResult = await pool.query(
-            `SELECT password_hash FROM users WHERE id = $1`, [userId]
-        );
-        if (!userResult.rows.length) return res.status(404).json({ message: 'User not found' });
-        if (!userResult.rows[0].password_hash) {
-            return res.status(400).json({ message: 'This account does not have a local password configured' });
-        }
-
-        const match = await bcrypt.compare(currentPassword, userResult.rows[0].password_hash);
-        if (!match) {
-            return res.status(400).json({ message: 'Current password is incorrect' });
-        }
-
-        const newHash = await bcrypt.hash(newPassword, 10);
-        await pool.query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [newHash, userId]);
-        await pool.query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [userId]).catch(() => {});
-        if (redisClient && redisClient.status === 'ready') {
-            await redisClient.set(`token_revoked:${userId}`, Date.now().toString(), 'EX', 86400).catch(() => {});
-        }
-
-        res.json({ message: 'Password changed successfully' });
-    } catch (err) {
-        console.error('PUT /settings/change-password error:', err.message);
-        res.status(500).json({ message: "An internal server error occurred. Please try again." });
+    if (!currentPassword || !newPassword) {
+        return res.status(400).json({ message: 'Both current and new password are required' });
     }
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+        return res.status(400).json({ message: 'New password must be at least 8 characters' });
+    }
+
+    return storage.run({ isWebRequest: true, bypassRls: true, userId: String(userId) }, async () => {
+        const client = await pool.connect();
+        let txOpen = false;
+        try {
+            await client.query('BEGIN');
+            txOpen = true;
+
+            const userResult = await client.query(
+                `SELECT password_hash FROM users WHERE id = $1 FOR UPDATE`, [userId]
+            );
+            if (!userResult.rows.length) {
+                await client.query('ROLLBACK');
+                txOpen = false;
+                return res.status(404).json({ message: 'User not found' });
+            }
+            if (!userResult.rows[0].password_hash) {
+                await client.query('ROLLBACK');
+                txOpen = false;
+                return res.status(400).json({ message: "Signed in with Google? Use 'Reset via Email OTP' to set your password." });
+            }
+
+            const match = await bcrypt.compare(currentPassword, userResult.rows[0].password_hash);
+            if (!match) {
+                await client.query('ROLLBACK');
+                txOpen = false;
+                return res.status(400).json({ message: 'Current password is incorrect' });
+            }
+
+            const newHash = await bcrypt.hash(newPassword, 10);
+            await client.query(`UPDATE users SET password_hash = $1, password_set = TRUE WHERE id = $2`, [newHash, userId]);
+            await client.query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [userId]);
+            await client.query('COMMIT');
+            txOpen = false;
+
+            if (redisClient && redisClient.status === 'ready') {
+                await redisClient.set(`token_revoked:${userId}`, Date.now().toString(), 'EX', 86400).catch(() => {});
+            }
+
+            return res.json({ message: 'Password changed successfully' });
+        } catch (err) {
+            if (txOpen) await client.query('ROLLBACK').catch(() => {});
+            console.error('PUT /settings/change-password error:', err.message);
+            return res.status(500).json({ message: "An internal server error occurred. Please try again." });
+        } finally {
+            client.release();
+        }
+    });
 });
 
 // ─── PUT /api/settings/notification-prefs ────────────────────────────────────

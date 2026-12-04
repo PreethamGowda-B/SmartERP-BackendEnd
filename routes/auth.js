@@ -815,44 +815,49 @@ router.post("/forgot-password", async (req, res) => {
   }
 });
 
-// Authenticated Employee Settings flow. The destination email is loaded from
+// Authenticated Employee/Owner Settings flow. The destination email is loaded from
 // the authenticated staff record rather than accepted from the browser.
 router.post("/request-password-reset-otp", authenticateToken, async (req, res) => {
-  try {
-    const userId = req.user?.userId || req.user?.id;
-    const userResult = await pool.query(
-      `SELECT id, email
-         FROM users
-        WHERE id::text = $1::text
-          AND role IN ('owner', 'employee', 'hr', 'super_admin')
-          AND is_active IS DISTINCT FROM FALSE
-        LIMIT 1`,
-      [String(userId || "")]
-    );
-    if (!userResult.rows.length) {
-      return res.status(403).json({ message: "Password recovery is unavailable for this account." });
-    }
-
-    const user = userResult.rows[0];
-    const normalizedEmail = String(user.email || "").trim().toLowerCase();
-    const rateLimit = await checkPasswordResetRateLimit(redisClient, `forgot_pw_limit:${normalizedEmail}`);
-    if (!rateLimit.allowed) {
-      return res.status(429).json({ message: "Too many password reset requests. Please try again later." });
-    }
-
-    const otp = await issueStaffPasswordResetOtp({ pool, email: normalizedEmail, computeHmacToken });
-    try {
-      await sendStaffPasswordResetEmail(normalizedEmail, otp);
-    } catch (emailError) {
-      console.error("Authenticated password recovery email failed:", emailError.message);
-      return res.status(503).json({ message: "Password recovery email is temporarily unavailable. Please retry later." });
-    }
-
-    return res.json({ ok: true, message: "A new verification code was sent to your account email." });
-  } catch (err) {
-    console.error("Authenticated password reset request failed:", err.message);
-    return res.status(500).json({ message: "Unable to send a password reset code. Please retry later." });
+  const userId = req.user?.userId || req.user?.id;
+  if (!userId) {
+    return res.status(401).json({ message: "Not authenticated" });
   }
+  return storage.run({ isWebRequest: true, bypassRls: true, userId: String(userId) }, async () => {
+    try {
+      const userResult = await pool.query(
+        `SELECT id, email
+           FROM users
+          WHERE id::text = $1::text
+            AND role IN ('owner', 'employee', 'hr', 'super_admin')
+            AND is_active IS DISTINCT FROM FALSE
+          LIMIT 1`,
+        [String(userId)]
+      );
+      if (!userResult.rows.length) {
+        return res.status(403).json({ message: "Password recovery is unavailable for this account." });
+      }
+
+      const user = userResult.rows[0];
+      const normalizedEmail = String(user.email || "").trim().toLowerCase();
+      const rateLimit = await checkPasswordResetRateLimit(redisClient, `forgot_pw_limit:${normalizedEmail}`);
+      if (!rateLimit.allowed) {
+        return res.status(429).json({ message: "Too many password reset requests. Please try again later." });
+      }
+
+      const otp = await issueStaffPasswordResetOtp({ pool, email: normalizedEmail, computeHmacToken });
+      try {
+        await sendStaffPasswordResetEmail(normalizedEmail, otp);
+      } catch (emailError) {
+        console.error("Authenticated password recovery email failed:", emailError.message);
+        return res.status(503).json({ message: "Password recovery email is temporarily unavailable. Please retry later." });
+      }
+
+      return res.json({ ok: true, message: "A new verification code was sent to your account email." });
+    } catch (err) {
+      console.error("Authenticated password reset request failed:", err.message);
+      return res.status(500).json({ message: "Unable to send a password reset code. Please retry later." });
+    }
+  });
 });
 
 // ---------------------------------------------

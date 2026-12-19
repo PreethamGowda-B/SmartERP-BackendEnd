@@ -21,7 +21,7 @@ function setTenantContext(req, res, next) {
     console.warn(`⚠️ setTenantContext: Authenticated user ${userId || 'unknown'} has no companyId on ${req.method} ${req.path}`);
   }
 
-  // Cross-tenant mismatch signal: Check if caller explicitly probes another tenant ID via headers or query
+  // Cross-tenant mismatch guard: Reject explicit attempts to target another tenant ID
   const explicitTarget = req.headers['x-company-id'] || req.query?.company_id || req.query?.companyId;
   if (explicitTarget && companyId && String(explicitTarget) !== String(companyId) && role !== 'super_admin') {
     const { emitSecurityEvent, SECURITY_EVENT_TYPES } = require('../utils/securityEmitter');
@@ -39,6 +39,10 @@ function setTenantContext(req, res, next) {
         reason: 'Client requested mismatched tenant ID',
         claimedCompanyId: String(explicitTarget).slice(0, 50),
       }
+    });
+    return res.status(403).json({
+      message: 'Forbidden: Tenant context mismatch.',
+      error: 'tenant_mismatch',
     });
   }
 

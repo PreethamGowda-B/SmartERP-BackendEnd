@@ -1,83 +1,94 @@
 /**
  * scripts/seedSuperAdmin.js
  *
- * Automatic seeding/verification of platform Super Admin account.
- * Runs during database initialization.
+ * Safe provisioning for platform Super Admin accounts.
+ * Runs during controlled database maintenance only.
  *
- * IMPORTANT: Checks by EMAIL specifically, not by role.
- * This ensures admin@prozync.in is always created even if
- * another super_admin (e.g. Google OAuth user) already exists.
+ * Security invariants:
+ *  - NEVER uses hardcoded default/fallback passwords.
+ *  - Fails safely (skips provisioning) when SUPER_ADMIN_PASSWORD is missing or weak.
+ *  - NEVER silently resets an existing Super Admin's password.
+ *  - Only creates missing accounts or ensures role='super_admin' when explicitly configured.
  */
 
 const { pool } = require('../db');
 const bcrypt = require('bcrypt');
 require('dotenv').config();
 
+function isStrongPassword(password) {
+  return (
+    typeof password === 'string' &&
+    password.length >= 12 &&
+    /[A-Z]/.test(password) &&
+    /[a-z]/.test(password) &&
+    /[0-9]/.test(password) &&
+    /[^A-Za-z0-9]/.test(password)
+  );
+}
+
+function getConfiguredSuperAdminPassword() {
+  const configured = process.env.SUPER_ADMIN_PASSWORD;
+  if (!isStrongPassword(configured)) {
+    return null;
+  }
+  return configured;
+}
+
 async function seedSuperAdmin() {
+  const rawPassword = getConfiguredSuperAdminPassword();
+  if (!rawPassword) {
+    console.warn(
+      '⚠️ Super Admin seeding skipped: SUPER_ADMIN_PASSWORD is missing or does not meet complexity requirements (>=12 chars, upper, lower, number, special).'
+    );
+    return { skipped: true, reason: 'missing_or_weak_password' };
+  }
+
+  const configuredEmails = [
+    process.env.SUPER_ADMIN_EMAIL,
+    ...(process.env.SUPER_ADMIN_SEED_EMAILS || '').split(','),
+  ]
+    .map((e) => String(e || '').toLowerCase().trim())
+    .filter((e) => e && e.includes('@'));
+
+  const uniqueEmails = [...new Set(configuredEmails)];
+  if (uniqueEmails.length === 0) {
+    console.warn('⚠️ Super Admin seeding skipped: SUPER_ADMIN_EMAIL is not configured.');
+    return { skipped: true, reason: 'missing_email' };
+  }
+
   try {
-    const superAdminAccounts = [
-      {
-        email: 'prozyncinnovations@gmail.com',
-        password: process.env.SUPER_ADMIN_PASSWORD || 'Preethu@4959',
-        name: 'Pro Zync'
-      },
-      {
-        email: 'admin@prozync.in',
-        password: process.env.SUPER_ADMIN_PASSWORD || 'Preethu@4959',
-        name: 'Prozync Platform Administrator'
-      }
-    ];
+    let created = 0;
+    let verified = 0;
 
-    if (process.env.SUPER_ADMIN_EMAIL && !superAdminAccounts.some(a => a.email === process.env.SUPER_ADMIN_EMAIL.toLowerCase().trim())) {
-      superAdminAccounts.push({
-        email: process.env.SUPER_ADMIN_EMAIL.toLowerCase().trim(),
-        password: process.env.SUPER_ADMIN_PASSWORD || 'Preethu@4959',
-        name: 'Custom Super Admin'
-      });
-    }
-
-    for (const acc of superAdminAccounts) {
-      const email = acc.email.toLowerCase().trim();
-      const rawPassword = acc.password;
-
-      const existing = await pool.query('SELECT id, role, password_hash, is_active FROM users WHERE LOWER(email) = $1', [email]);
+    for (const email of uniqueEmails) {
+      const existing = await pool.query(
+        'SELECT id, role, is_active, (password_hash IS NOT NULL) AS has_password FROM users WHERE LOWER(email) = $1',
+        [email]
+      );
 
       if (existing.rows.length > 0) {
+        // Never overwrite an existing Super Admin's password automatically.
+        verified += 1;
         const user = existing.rows[0];
-        const needsRoleUpdate = user.role !== 'super_admin';
-        const needsActiveUpdate = !user.is_active;
-        let passwordMatch = false;
-
-        if (user.password_hash) {
-          try {
-            passwordMatch = await bcrypt.compare(rawPassword, user.password_hash);
-          } catch (e) {
-            passwordMatch = false;
-          }
-        }
-
-        if (needsRoleUpdate || needsActiveUpdate || !passwordMatch) {
-          const hash = await bcrypt.hash(rawPassword, 12);
-          await pool.query(
-            "UPDATE users SET role = 'super_admin', is_active = TRUE, password_set = TRUE, password_hash = $1 WHERE LOWER(email) = $2",
-            [hash, email]
-          );
-          console.log(`🛡️ Updated Super Admin account (${email}): role=${needsRoleUpdate ? 'fixed' : 'ok'}, password=${!passwordMatch ? 'reset' : 'ok'}`);
-        } else {
-          console.log(`🛡️ Super Admin account (${email}) ready & verified`);
-        }
+        console.log(
+          `🛡️ Super Admin account (${email}) already exists (role=${user.role}, active=${user.is_active}, hasPassword=${user.has_password}); password left unchanged.`
+        );
       } else {
         const hash = await bcrypt.hash(rawPassword, 12);
         await pool.query(
           "INSERT INTO users (email, password_hash, role, name, is_active, password_set) VALUES ($1, $2, 'super_admin', $3, TRUE, TRUE)",
-          [email, hash, acc.name]
+          [email, hash, 'Platform Administrator']
         );
+        created += 1;
         console.log(`🛡️ Created platform Super Admin account (${email})`);
       }
     }
+
+    return { skipped: false, created, verified };
   } catch (err) {
     console.warn('⚠️ Super Admin seeding skipped:', err.message);
+    return { skipped: true, reason: 'db_error' };
   }
 }
 
-module.exports = { seedSuperAdmin };
+module.exports = { seedSuperAdmin, isStrongPassword, getConfiguredSuperAdminPassword };

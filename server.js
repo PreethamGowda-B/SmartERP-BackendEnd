@@ -151,13 +151,12 @@ const corsOptions = {
       process.env.SUPERADMIN_FRONTEND_ORIGIN,
     ].filter(Boolean).map(o => o.toLowerCase().trim());
 
-    // Only allow specific authorized origins, *.prozync.in subdomains, or exact SmartERP vercel deployments
+    // Only allow specific authorized origins or exact SmartERP vercel deployments
     const isAllowedVercelPreview = /^https:\/\/smart-erp-front-end(-[a-z0-9-]+)?\.vercel\.app$/.test(cleanOrigin);
 
     if (
       allowedOrigins.includes(cleanOrigin) ||
       configuredOrigins.includes(cleanOrigin) ||
-      cleanOrigin.endsWith(".prozync.in") ||
       isAllowedVercelPreview
     ) {
       return callback(null, true);
@@ -242,10 +241,16 @@ app.use(helmet({
   dnsPrefetchControl: { allow: true },
 }));
 
-// ✅ Rate limiting
+// ✅ Rate limiting (Redis-backed across all workers, bounded in-memory fallback on Redis outage)
+const { redisClient } = require("./utils/redis");
+const { RedisRateLimitStore } = require("./utils/redisRateLimitStore");
+
+const createRateLimitStore = (prefix) => new RedisRateLimitStore({ redisClient, prefix });
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20, // Strict for login/signup
+  store: createRateLimitStore("rl:auth:"),
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
@@ -254,6 +259,7 @@ const authLimiter = rateLimit({
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 100, // More relaxed for status checks
+  store: createRateLimitStore("rl:api:"),
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
@@ -262,21 +268,38 @@ const apiLimiter = rateLimit({
 const refreshLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 300,
+  store: createRateLimitStore("rl:refresh:"),
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many token refresh requests, please try again later." },
 });
 
-app.use("/api/auth/login", authLimiter);
-app.use("/api/auth/signup", authLimiter);
-app.use("/api/auth/refresh", refreshLimiter);
-app.use("/api/subscription", apiLimiter); // ✅ Relaxed limit for subs
-app.use("/api/payments", apiLimiter);
+const otpAndResetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10, // Strict per-IP limit for OTP, check-email, and password-reset endpoints
+  store: createRateLimitStore("rl:otp:"),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many verification or recovery requests, please try again later." },
+});
+
+app.use(["/api/auth/login", "/api/v1/auth/login"], authLimiter);
+app.use(["/api/auth/signup", "/api/v1/auth/signup"], authLimiter);
+app.use(["/api/auth/send-otp", "/api/v1/auth/send-otp"], otpAndResetLimiter);
+app.use(["/api/auth/verify-otp", "/api/v1/auth/verify-otp"], otpAndResetLimiter);
+app.use(["/api/auth/forgot-password", "/api/v1/auth/forgot-password"], otpAndResetLimiter);
+app.use(["/api/auth/verify-reset-otp", "/api/v1/auth/verify-reset-otp"], otpAndResetLimiter);
+app.use(["/api/auth/reset-password", "/api/v1/auth/reset-password"], otpAndResetLimiter);
+app.use(["/api/auth/check-email", "/api/v1/auth/check-email"], otpAndResetLimiter);
+app.use(["/api/auth/refresh", "/api/v1/auth/refresh"], refreshLimiter);
+app.use(["/api/subscription", "/api/v1/subscription"], apiLimiter); // ✅ Relaxed limit for subs
+app.use(["/api/payments", "/api/v1/payments"], apiLimiter);
 
 // Customer Portal auth rate limiter (20 req / 15 min per IP)
 const customerAuthLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
+  store: createRateLimitStore("rl:custauth:"),
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
@@ -318,7 +341,7 @@ const healthHandler = async (req, res) => {
     res.status(500).json({
       status: "error",
       database: "disconnected",
-      message: err.message,
+      message: "Database connectivity check failed.",
     });
   }
 };
@@ -341,15 +364,19 @@ app.get("/", (req, res) => res.status(200).json({ status: "ok" }));
 const generalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 300,
+  store: createRateLimitStore("rl:general:"),
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
   skip: (req) => {
-    // Skip for already-limited auth & health routes
+    // req.path is relative to the "/api" mount point
+    const p = req.path || '';
     return (
-      req.path.startsWith('/api/auth/') ||
-      req.path.startsWith('/api/v1/auth/') ||
-      req.path.includes('/health')
+      p.startsWith('/auth/') ||
+      p.startsWith('/v1/auth/') ||
+      p.startsWith('/customer/auth/') ||
+      p.startsWith('/v1/customer/auth/') ||
+      p.includes('/health')
     );
   }
 });
@@ -368,8 +395,9 @@ app.set("trust proxy", 1);
 
 // ✅ Common middlewares
 app.use(cookieParser());
+const DEFAULT_JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '5mb';
 app.use(express.json({
-  limit: '50mb',
+  limit: DEFAULT_JSON_BODY_LIMIT,
   verify: (req, res, buf) => {
     // Razorpay signs the exact request bytes. Retain those bytes only on the
     // signed callback route; keeping a decoded duplicate for every API body
@@ -387,7 +415,7 @@ app.use(express.json({
     }
   }
 }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.urlencoded({ limit: DEFAULT_JSON_BODY_LIMIT, extended: true }));
 
 // ✅ Passport — required for customer Google OAuth (customer-google strategy)
 // session: false because we use stateless JWT cookies, not server-side sessions
@@ -1188,7 +1216,6 @@ app.use((err, req, res, next) => {
   const cleanOrigin = origin ? origin.toLowerCase().trim() : '';
   const isAllowedOrigin = cleanOrigin && (
     allowedOrigins.includes(cleanOrigin) ||
-    cleanOrigin.endsWith('.prozync.in') ||
     allowedPatterns.some(p => p.test(cleanOrigin))
   );
   if (isAllowedOrigin) {

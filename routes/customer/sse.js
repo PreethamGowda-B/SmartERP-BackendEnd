@@ -33,46 +33,48 @@ function authenticateSSE(req, res, next) {
 
   // 1. Primary: HttpOnly cookies (check both customer and user/employee)
   if (req.cookies) {
-    token = req.cookies.customer_access_token || 
-            req.cookies.user_access_token || 
-            req.cookies.access_token || 
+    token = req.cookies.customer_access_token ||
+            req.cookies.user_access_token ||
+            req.cookies.access_token ||
             req.cookies.business_access_token ||
             req.cookies.superadmin_access_token;
   }
 
-  // 2. Fallback: ?token= query param (if cookie absent OR cookie fails later, though we only take one here)
-  if (!token && req.query && req.query.token) {
-    token = req.query.token;
-  }
-
-  // If we have a query token, we can prefer it if it's explicitly passed, but let's just stick to token.
-  // Actually, to prevent stale cookie 401s overriding valid query tokens, let's prefer query token if present:
-  if (req.query && req.query.token) {
-    token = req.query.token;
+  // 2. Authorization Bearer header fallback for non-browser SSE clients
+  if (!token && req.headers?.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    token = req.headers.authorization.slice('Bearer '.length);
   }
 
   if (!token) {
     return res.status(401).json({ message: 'Not authenticated' });
   }
 
-  jwt.verify(token, process.env.JWT_SECRET, (err, payload) => {
-    if (err) {
-      return res.status(401).json({ message: 'Invalid or expired token' });
-    }
-    if (payload.role !== 'customer' && payload.role !== 'employee' && payload.role !== 'owner' && payload.role !== 'admin' && payload.role !== 'super_admin') {
-      return res.status(403).json({ message: 'Access denied' });
-    }
-    req.user = payload;
-    const companyId = payload.companyId || payload.company_id;
-    const userId = payload.id || payload.customerId || payload.userId;
-    storage.run({
-      isWebRequest: true,
-      companyId,
-      role: payload.role,
-      userId,
-      bypassRls: false,
-    }, next);
-  });
+  const secrets = [process.env.JWT_SECRET, process.env.JWT_SECRET_OLD].filter(Boolean);
+  let payload = null;
+  for (const secret of secrets) {
+    try {
+      payload = jwt.verify(token, secret);
+      break;
+    } catch (_) {}
+  }
+
+  if (!payload) {
+    return res.status(401).json({ message: 'Invalid or expired token' });
+  }
+
+  if (payload.role !== 'customer' && payload.role !== 'employee' && payload.role !== 'owner' && payload.role !== 'admin' && payload.role !== 'super_admin') {
+    return res.status(403).json({ message: 'Access denied' });
+  }
+  req.user = payload;
+  const companyId = payload.companyId || payload.company_id;
+  const userId = payload.id || payload.customerId || payload.userId;
+  return storage.run({
+    isWebRequest: true,
+    companyId,
+    role: payload.role,
+    userId,
+    bypassRls: false,
+  }, next);
 }
 
 // ─── GET /jobs/:id/events ─────────────────────────────────────────────────────

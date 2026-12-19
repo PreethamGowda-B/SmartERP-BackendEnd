@@ -26,7 +26,7 @@ const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const { Resend } = require('resend');
 
 const { pool } = require('../../db');
-const redisClient = require('../../utils/redis');
+const { redisClient } = require('../../utils/redis');
 const { validateCompanyCode } = require('../../utils/companyIdGenerator');
 const { storage } = require('../../middleware/als');
 const { hashToken } = require('../../utils/tokenHash');
@@ -829,15 +829,63 @@ async function customerLogoutHandler(req, res) {
             [row.id]
           );
         }
+
+        // Immediately invalidate active customer access tokens in Redis
+        if (redisClient && redisClient.status === 'ready') {
+          const ops = [
+            redisClient.set(`customer_token_revoked:${row.customer_id}`, Date.now().toString(), 'EX', 86400),
+          ];
+          if (row.token_family) {
+            ops.push(redisClient.set(`revoked_sid:${row.token_family}`, '1', 'EX', 86400));
+          }
+          await Promise.all(ops).catch(() => {});
+        }
       }
     } catch (e) {
       console.error('Logout revoke error:', e.message);
     }
   }
 
+  // Fallback revocation path: if no refresh cookie/token matched, safely verify
+  // the access cookie or Authorization Bearer token so access-cookie-only logout
+  // still revokes the session immediately in Redis.
+  if (!revokedCustomerId) {
+    const accessToken =
+      (req.cookies && req.cookies['customer_access_token']) ||
+      (req.headers?.authorization && req.headers.authorization.startsWith('Bearer ')
+        ? req.headers.authorization.slice('Bearer '.length).trim()
+        : null);
+    if (accessToken) {
+      const secrets = [process.env.JWT_SECRET, process.env.JWT_SECRET_OLD].filter(Boolean);
+      let decoded = null;
+      for (const secret of secrets) {
+        try {
+          decoded = jwt.verify(accessToken, secret);
+          break;
+        } catch (_) {}
+      }
+      if (decoded && decoded.role === 'customer') {
+        const cid = decoded.id || decoded.customerId || decoded.userId;
+        if (cid) {
+          revokedCustomerId = cid;
+          if (redisClient && redisClient.status === 'ready') {
+            const ops = [
+              redisClient.set(`customer_token_revoked:${cid}`, Date.now().toString(), 'EX', 86400),
+            ];
+            if (decoded.sid) {
+              ops.push(redisClient.set(`revoked_sid:${decoded.sid}`, '1', 'EX', 86400));
+            }
+            await Promise.all(ops).catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
   // Clear cookies
   res.clearCookie('customer_access_token', { path: '/', sameSite: 'none', secure: true });
   res.clearCookie('customer_refresh_token', { path: '/', sameSite: 'none', secure: true });
+  res.clearCookie('customer_onboarding_token', { path: '/', sameSite: 'none', secure: true });
   res.clearCookie('csrf_token', { path: '/', sameSite: 'none', secure: true });
 
   // Non-blocking audit log
@@ -861,13 +909,15 @@ router.post('/onboarding', [
   body('company_code').trim().notEmpty().withMessage('Company code is required'),
   body('phone').optional().trim(),
 ], async (req, res) => {
-  // Read tempToken from Authorization header or request body
-  let tempToken = null;
-  const authHeader = req.headers['authorization'];
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    tempToken = authHeader.split(' ')[1];
-  } else if (req.body && req.body.tempToken) {
-    tempToken = req.body.tempToken;
+  // Read tempToken from HttpOnly onboarding cookie (primary), Authorization header, or request body
+  let tempToken = req.cookies?.customer_onboarding_token || null;
+  if (!tempToken) {
+    const authHeader = req.headers['authorization'];
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      tempToken = authHeader.split(' ')[1];
+    } else if (req.body && req.body.tempToken) {
+      tempToken = req.body.tempToken;
+    }
   }
 
   if (!tempToken) {
@@ -930,6 +980,7 @@ router.post('/onboarding', [
 
     // Issue full JWT cookies
     await issueTokens(res, req, customer);
+    res.clearCookie('customer_onboarding_token', { path: '/', sameSite: 'none', secure: true });
 
     auditLog(req, customer.id, 'customer_onboarding_complete', { company_id: companyId }, companyId);
 

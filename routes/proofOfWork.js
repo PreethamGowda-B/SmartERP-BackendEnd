@@ -20,7 +20,7 @@ function resolveCaller(req) {
   if (req.user) return req.user;
   if (req.customer) return { ...req.customer, role: 'customer' };
 
-  const token = req.query?.token ||
+  const token =
     (req.headers.authorization && req.headers.authorization.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null) ||
     req.cookies?.customer_access_token || req.cookies?.user_access_token || req.cookies?.access_token;
 

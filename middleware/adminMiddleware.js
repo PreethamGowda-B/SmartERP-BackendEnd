@@ -10,17 +10,14 @@ function authenticateSuperAdmin(req, res, next) {
     return res.status(401).json({ message: "Not authenticated" });
   }
 
-  // Check if role is super_admin or email matches SUPER_ADMIN_EMAIL env var
-  const envSuperAdminEmail = process.env.SUPER_ADMIN_EMAIL?.toLowerCase().trim();
-  const userEmail = user.email?.toLowerCase().trim();
-
+  // Strictly require the authoritative super_admin role.
+  // Never elevate an account solely on an email env-var match.
   const isSuperAdminRole = user.role === 'super_admin';
-  const matchesEnvEmail = Boolean(envSuperAdminEmail && userEmail === envSuperAdminEmail);
 
-  if (isSuperAdminRole || matchesEnvEmail) {
+  if (isSuperAdminRole) {
     // The database RLS layer also checks app.current_role. Keep that context
-    // consistent with this authorization decision, including the configured
-    // email fallback, without enabling BYPASSRLS or changing the tenant ID.
+    // consistent with this authorization decision without enabling BYPASSRLS
+    // or changing the tenant ID.
     const { storage } = require('./als');
     const context = storage.getStore() || {};
     return storage.run({ ...context, role: 'super_admin' }, next);

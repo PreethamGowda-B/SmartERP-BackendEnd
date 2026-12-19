@@ -87,6 +87,7 @@ router.post(
                             {
                                 folder: `smarterp/documents/${companyId}`,
                                 resource_type: isImage ? 'image' : 'raw',
+                                type: 'authenticated',
                                 public_id: `doc_${crypto.randomUUID()}`,
                                 ...(isImage && { transformation: [{ width: 1600, crop: 'limit' }] })
                             },
@@ -238,6 +239,40 @@ router.get('/:id/download', authenticateToken, async (req, res) => {
             return res.status(404).json({ message: 'Document file URL missing' });
         }
 
+        // For Cloudinary authenticated/private assets, generate a short-lived signed URL
+        if (hasCloudinaryConfig && typeof doc.file_url === 'string' && doc.file_url.includes('res.cloudinary.com') && doc.file_url.includes('/authenticated/')) {
+            try {
+                const parsed = new URL(doc.file_url);
+                const segments = parsed.pathname.split('/');
+                const authIdx = segments.indexOf('authenticated');
+                const resourceType = authIdx > 0 ? segments[authIdx - 1] : 'image';
+                // Skip optional version segment (v123456)
+                const afterAuth = segments.slice(authIdx + 1);
+                if (afterAuth.length > 0 && /^v\d+$/.test(afterAuth[0])) {
+                    afterAuth.shift();
+                }
+                const publicIdWithExt = afterAuth.join('/');
+                const publicId = resourceType === 'raw'
+                    ? publicIdWithExt
+                    : publicIdWithExt.replace(/\.[^.]+$/, '');
+                const formatMatch = publicIdWithExt.match(/\.([^.]+)$/);
+                const signedUrl = cloudinary.url(publicId, {
+                    resource_type: resourceType,
+                    type: 'authenticated',
+                    sign_url: true,
+                    secure: true,
+                    expires_at: Math.floor(Date.now() / 1000) + 300, // 5-minute TTL
+                    ...(resourceType !== 'raw' && formatMatch ? { format: formatMatch[1] } : {}),
+                });
+                res.setHeader('Cache-Control', 'no-store, private');
+                return res.redirect(signedUrl);
+            } catch (signErr) {
+                console.error('Failed to generate signed document URL:', signErr.message);
+                return res.status(502).json({ message: 'Failed to generate secure document link' });
+            }
+        }
+
+        res.setHeader('Cache-Control', 'no-store, private');
         return res.redirect(doc.file_url);
     } catch (err) {
         console.error('❌ Error downloading document:', err);

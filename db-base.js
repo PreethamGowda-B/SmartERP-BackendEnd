@@ -14,15 +14,55 @@ function resolvePoolMax(value = process.env.DB_POOL_MAX) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_DB_POOL_MAX;
 }
 
+const fs = require('fs');
+const path = require('path');
+
+function loadSslCa(env = process.env) {
+  const inlineCa = typeof env.DB_SSL_CA === 'string' ? env.DB_SSL_CA.trim() : '';
+  const caPath = typeof env.DB_SSL_CA_PATH === 'string' ? env.DB_SSL_CA_PATH.trim() : '';
+
+  if (inlineCa) {
+    // Support escaped \n sequences commonly used in PaaS env vars (e.g. Render)
+    const normalized = inlineCa.replace(/\\n/g, '\n');
+    if (!normalized.includes('-----BEGIN CERTIFICATE-----')) {
+      throw new Error('Invalid DB_SSL_CA configuration: value must be a PEM-encoded certificate.');
+    }
+    return normalized;
+  }
+
+  if (caPath) {
+    const resolvedPath = path.resolve(caPath);
+    let content;
+    try {
+      content = fs.readFileSync(resolvedPath, 'utf8').trim();
+    } catch {
+      throw new Error('Invalid DB_SSL_CA_PATH configuration: certificate file could not be read.');
+    }
+    if (!content.includes('-----BEGIN CERTIFICATE-----')) {
+      throw new Error('Invalid DB_SSL_CA_PATH configuration: file must contain a PEM-encoded certificate.');
+    }
+    return content;
+  }
+
+  return null;
+}
+
 // SSL configuration driven by explicit env vars rather than URL string matching.
-function resolveSsl() {
-  if (process.env.DATABASE_URL?.includes('sslmode=disable')) return false;
-  const flag = (process.env.DB_SSL || '').toLowerCase();
-  if (flag === 'true') return { rejectUnauthorized: true };
+// Enforces TLS certificate verification by default for cloud providers.
+// Supply the provider's official Root CA via DB_SSL_CA or DB_SSL_CA_PATH.
+// Use DB_SSL=no-verify ONLY if an isolated non-production environment requires it.
+function resolveSsl(env = process.env) {
+  if (env.DATABASE_URL?.includes('sslmode=disable')) return false;
+  const flag = (env.DB_SSL || '').toLowerCase();
+  const ca = loadSslCa(env);
+
   if (flag === 'no-verify') return { rejectUnauthorized: false };
-  // Default to SSL for Supabase/Neon/cloud database providers
-  if (process.env.DATABASE_URL?.includes('supabase') || process.env.DATABASE_URL?.includes('neon')) {
-    return { rejectUnauthorized: false };
+  if (flag === 'true' || ca) {
+    return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+  }
+  // Default to verified SSL for Supabase/Neon/cloud database providers
+  if (env.DATABASE_URL?.includes('supabase') || env.DATABASE_URL?.includes('neon')) {
+    return { rejectUnauthorized: true };
   }
   return false;
 }
@@ -44,4 +84,4 @@ pool.on('error', (err) => {
   console.error('Unexpected error on idle PostgreSQL client', err.message);
 });
 
-module.exports = { pool, cleanConnectionString, resolvePoolMax, DEFAULT_DB_POOL_MAX };
+module.exports = { pool, cleanConnectionString, resolvePoolMax, DEFAULT_DB_POOL_MAX, resolveSsl, loadSslCa };

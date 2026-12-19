@@ -7,7 +7,7 @@ function getRequestPath(req) {
 }
 
 function isSuperAdminRoute(path) {
-  return ["/api/admin", "/api/superadmin", "/api/v1/superadmin"].some((prefix) => matchesPath(path, prefix));
+  return ["/api/admin", "/api/v1/admin", "/api/superadmin", "/api/v1/superadmin"].some((prefix) => matchesPath(path, prefix));
 }
 
 function isRoleScopedAIRoute(path) {
@@ -36,10 +36,9 @@ function selectRequestAuthToken(req) {
     return authHeader.slice("Bearer ".length);
   }
 
-  // Notifications use credentialed EventSource cookies. Never accept a JWT
-  // from this endpoint's query string, where it can leak into logs/history.
-  if (!isNotificationsSseRoute(path) && req.query?.token) return req.query.token;
-
+  // Never accept JWTs in URL query strings — query tokens leak into proxy logs,
+  // browser history, and Referer headers. Clients must send HttpOnly cookies or
+  // the Authorization: Bearer header.
   if (isRoleScopedAIRoute(path)) {
     // AI is available to multiple staff roles. Without a Bearer token, use the
     // staff cookie only; never silently elevate the request via admin cookies.

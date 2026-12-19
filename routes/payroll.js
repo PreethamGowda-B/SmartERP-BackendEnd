@@ -208,42 +208,44 @@ router.get('/', authenticateToken, loadPlan, requireFeature('payroll'), async (r
     let query;
     let params;
 
+    const baseSelect = `SELECT p.*, c.company_name, c.company_id AS company_code, c.address AS company_address, c.phone AS company_phone, c.contact_email AS company_email FROM payroll p LEFT JOIN companies c ON c.id::text = p.company_id::text`;
+
     if (role === 'owner' || role === 'admin' || role === 'hr') {
       // Owner, admin, and HR see generated payroll records for their company
-      query = `SELECT * FROM payroll WHERE company_id = $1`;
+      query = `${baseSelect} WHERE p.company_id = $1`;
       params = [req.user.companyId];
 
       // Add optional filters
       if (month) {
         params.push(month);
-        query += ` AND payroll_month = $` + params.length;
+        query += ` AND p.payroll_month = $` + params.length;
       }
       if (year) {
         params.push(year);
-        query += ` AND payroll_year = $` + params.length;
+        query += ` AND p.payroll_year = $` + params.length;
       }
       if (employee_email) {
         params.push(employee_email);
-        query += ` AND employee_email = $` + params.length;
+        query += ` AND p.employee_email = $` + params.length;
       }
 
-      query += ` ORDER BY payroll_year DESC, payroll_month DESC, created_at DESC`;
+      query += ` ORDER BY p.payroll_year DESC, p.payroll_month DESC, p.created_at DESC`;
     } else {
       // Employee sees only their own payroll (scoped to their company)
-      query = `SELECT * FROM payroll WHERE employee_id = $1 AND company_id = $2`;
+      query = `${baseSelect} WHERE p.employee_id = $1 AND p.company_id = $2`;
       params = [userId, req.user.companyId];
 
       // Add optional filters
       if (month) {
         params.push(month);
-        query += ` AND payroll_month = $` + params.length;
+        query += ` AND p.payroll_month = $` + params.length;
       }
       if (year) {
         params.push(year);
-        query += ` AND payroll_year = $` + params.length;
+        query += ` AND p.payroll_year = $` + params.length;
       }
 
-      query += ` ORDER BY payroll_year DESC, payroll_month DESC`;
+      query += ` ORDER BY p.payroll_year DESC, p.payroll_month DESC`;
     }
 
     const result = await pool.query(query, params);
@@ -266,23 +268,23 @@ router.get('/all', authenticateToken, loadPlan, requireFeature('payroll'), async
 
     const { month, year, employee_email } = req.query;
 
-    let query = `SELECT * FROM payroll WHERE company_id = $1`;
+    let query = `SELECT p.*, c.company_name, c.company_id AS company_code, c.address AS company_address, c.phone AS company_phone, c.contact_email AS company_email FROM payroll p LEFT JOIN companies c ON c.id::text = p.company_id::text WHERE p.company_id = $1`;
     const params = [companyId];
 
     if (month) {
       params.push(month);
-      query += ` AND payroll_month = $` + params.length;
+      query += ` AND p.payroll_month = $` + params.length;
     }
     if (year) {
       params.push(year);
-      query += ` AND payroll_year = $` + params.length;
+      query += ` AND p.payroll_year = $` + params.length;
     }
     if (employee_email) {
       params.push(employee_email);
-      query += ` AND employee_email ILIKE $` + params.length; // Case-insensitive search
+      query += ` AND p.employee_email ILIKE $` + params.length; // Case-insensitive search
     }
 
-    query += ` ORDER BY payroll_year DESC, payroll_month DESC, created_at DESC`;
+    query += ` ORDER BY p.payroll_year DESC, p.payroll_month DESC, p.created_at DESC`;
 
     const result = await pool.query(query, params);
     console.log(`✅ Fetched ${result.rows.length} payroll records for company ${companyId}`);

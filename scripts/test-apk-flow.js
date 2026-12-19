@@ -23,7 +23,11 @@ async function testApkLoginFlow() {
     
     // Create a dummy token for testing the endpoint
     const jwt = require('jsonwebtoken');
-    const token = jwt.sign({ id: userId }, process.env.ACCESS_SECRET || process.env.JWT_SECRET || 'secret', { expiresIn: '1h' });
+    const jwtSecret = process.env.ACCESS_SECRET || process.env.JWT_SECRET;
+    if (!jwtSecret) {
+      throw new Error('ACCESS_SECRET or JWT_SECRET env var is required');
+    }
+    const token = jwt.sign({ id: userId }, jwtSecret, { expiresIn: '1h' });
     
     // 2. Simulate the APK's POST request exactly as it's written in Kotlin
     console.log(`   2. Simulating APK POST /update-push-token...`);

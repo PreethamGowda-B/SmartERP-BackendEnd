@@ -37,14 +37,22 @@ async function notifyOtherOwnersOfGstInvoice({ companyId, actorId, invoice, acti
   });
 }
 
-/**
- * Generates a signed token for secure invoice PDF access.
- */
-function generateInvoiceToken(invoiceId, companyId, expiresIn = '30d') {
-  return jwt.sign(
-    { invoiceId, companyId, type: 'invoice_pdf' },
-    process.env.JWT_SECRET,
-    { expiresIn }
+const {
+  createInvoiceDownloadToken,
+  resolveInvoiceDownloadToken,
+  revokeAllInvoiceDownloadTokens,
+} = require('../utils/invoiceDownloadToken');
+
+function extractBearerOrCookieToken(req) {
+  return (
+    (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.split(' ')[1]
+      : null) ||
+    req.cookies?.access_token ||
+    req.cookies?.user_access_token ||
+    req.cookies?.customer_access_token ||
+    req.cookies?.superadmin_access_token ||
+    null
   );
 }
 
@@ -65,12 +73,27 @@ function verifyAnyInvoiceToken(token) {
 }
 
 /**
- * Verifies access to invoice PDF via session or signed token.
+ * Verifies access to invoice PDF via authenticated session OR opaque hashed
+ * download credential (never reusable JWTs in URL query strings).
  */
+function isPdfDownloadRequest(req) {
+  return String(req.method || '').toUpperCase() === 'GET' && /\/pdf\/?$/.test(String(req.path || ''));
+}
+
 function verifyInvoiceAccess(req, invoice) {
-  const token = req.query.token ||
-    (req.headers.authorization && req.headers.authorization.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null) ||
-    req.cookies?.access_token || req.cookies?.user_access_token || req.cookies?.customer_access_token || req.cookies?.superadmin_access_token;
+  if (req.invoiceDownloadGrant) {
+    // Opaque PDF download credentials are strictly read-only for GET /:id/pdf.
+    if (!isPdfDownloadRequest(req)) {
+      return false;
+    }
+    return (
+      req.invoiceDownloadGrant.invoiceId === String(invoice.id) &&
+      req.invoiceDownloadGrant.companyId === String(invoice.company_id) &&
+      req.invoiceDownloadGrant.purpose === 'invoice_pdf'
+    );
+  }
+
+  const token = extractBearerOrCookieToken(req);
 
   if (token) {
     const decoded = verifyAnyInvoiceToken(token);
@@ -113,16 +136,35 @@ function verifyInvoiceAccess(req, invoice) {
 }
 
 // These customer-facing invoice routes authenticate inside their handlers to
-// support both bearer tokens and signed invoice links. Establish the tenant
-// context before their first database query so FORCE RLS permits company rows.
-function setInvoiceTenantContext(req, res, next) {
-  const token = req.query.token ||
-    (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')
-      ? req.headers.authorization.split(' ')[1]
-      : null) ||
-    req.cookies?.access_token || req.cookies?.user_access_token ||
-    req.cookies?.customer_access_token || req.cookies?.superadmin_access_token;
+// support both session auth (cookie/Bearer) and opaque single-purpose download
+// credentials. Establish tenant context before the first query for FORCE RLS.
+async function setInvoiceTenantContext(req, res, next) {
+  const queryToken = req.query?.token;
+  if (queryToken) {
+    // Never allow PDF download credentials on non-PDF routes (e.g. dispute/track).
+    if (!isPdfDownloadRequest(req)) {
+      return res.status(403).json({ error: 'Download credential is valid only for viewing this invoice PDF.' });
+    }
+    const grant = await resolveInvoiceDownloadToken({ redisClient, rawToken: queryToken });
+    if (!grant) {
+      return res.status(401).json({ error: 'Invalid or expired invoice link' });
+    }
+    // Reject invoice ID mismatches immediately before querying the database.
+    if (req.params?.id && String(req.params.id) !== grant.invoiceId) {
+      return res.status(403).json({ error: 'Forbidden: Download credential does not match this invoice' });
+    }
+    req.invoiceDownloadGrant = grant;
+    req.invoiceAccessCompanyId = grant.companyId;
+    return storage.run({
+      isWebRequest: true,
+      companyId: grant.companyId,
+      role: 'invoice_viewer',
+      userId: null,
+      bypassRls: false,
+    }, next);
+  }
 
+  const token = extractBearerOrCookieToken(req);
   if (!token) return next();
 
   try {
@@ -176,7 +218,7 @@ router.get('/', authenticate, requireFinanceReadAccess, async (req, res) => {
     return res.json({ success: true, invoices: result.rows });
   } catch (err) {
     console.error('GET /api/invoices error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -274,7 +316,7 @@ router.get('/job/:jobId', authenticate, requireFinanceReadAccess, async (req, re
     });
   } catch (err) {
     console.error('GET /api/invoices/job/:jobId error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -358,7 +400,7 @@ router.get('/:id', authenticate, requireFinanceReadAccess, async (req, res) => {
     });
   } catch (err) {
     console.error('GET /api/invoices/:id error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -389,7 +431,7 @@ router.get('/customers/search', authenticate, async (req, res) => {
     return res.json({ success: true, customers: result.rows });
   } catch (err) {
     console.error('GET /api/invoices/customers/search error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -425,7 +467,7 @@ router.post('/customers/quick-create', authenticate, async (req, res) => {
     });
   } catch (err) {
     console.error('POST /api/invoices/customers/quick-create error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -456,7 +498,7 @@ router.get('/inventory/search', authenticate, async (req, res) => {
     return res.json({ success: true, items: result.rows });
   } catch (err) {
     console.error('GET /api/invoices/inventory/search error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -637,6 +679,11 @@ router.post('/:id/reissue', authenticate, async (req, res) => {
       updateData,
     });
 
+    // Immediately invalidate any old PDF download links for the superseded invoice.
+    if (result?.reason !== 'idempotent_replay') {
+      await revokeAllInvoiceDownloadTokens({ redisClient, companyId, invoiceId: parentInvoiceId });
+    }
+
     if (result?.reason !== 'idempotent_replay') {
       await notifyOtherOwnersOfGstInvoice({ companyId, actorId: userId, invoice: result?.invoice, action: 'reissued' })
         .catch((error) => console.warn('GST invoice revision owner notification could not be persisted:', error.message));
@@ -673,7 +720,7 @@ router.post('/:id/reissue', authenticate, async (req, res) => {
 router.post('/:id/track', setInvoiceTenantContext, async (req, res) => {
   try {
     const { id } = req.params;
-    const { actionType, performedByType, performedById, performedByName } = req.body;
+    const { actionType } = req.body;
 
     // Securely resolve company_id and customer_id directly from the database
     const invRow = await pool.query(`SELECT id, company_id, customer_id FROM invoices WHERE id = $1`, [id]);
@@ -687,6 +734,14 @@ router.post('/:id/track', setInvoiceTenantContext, async (req, res) => {
 
     const { company_id: companyId, customer_id: customerId } = invRow.rows[0];
 
+    // Derive actor identity strictly from verified server-side session token;
+    // never trust client-supplied performedByType/Id/Name.
+    const verifiedToken = extractBearerOrCookieToken(req);
+    const verifiedCaller = req.user || (verifiedToken ? verifyAnyInvoiceToken(verifiedToken) : null);
+    const actorRole = verifiedCaller?.role ? String(verifiedCaller.role).toLowerCase() : 'anonymous';
+    const actorId = verifiedCaller?.userId || verifiedCaller?.customerId || verifiedCaller?.id || null;
+    const actorName = verifiedCaller?.name || verifiedCaller?.email || (actorRole === 'anonymous' ? 'Anonymous' : actorRole);
+
     const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const userAgent = req.headers['user-agent'] || '';
 
@@ -694,9 +749,9 @@ router.post('/:id/track', setInvoiceTenantContext, async (req, res) => {
       invoiceId: id,
       companyId,
       actionType,
-      performedByType: performedByType || 'customer',
-      performedById: performedById || customerId,
-      performedByName,
+      performedByType: actorRole,
+      performedById: actorId,
+      performedByName: actorName,
       ipAddress: clientIp,
       userAgent,
     });
@@ -704,7 +759,7 @@ router.post('/:id/track', setInvoiceTenantContext, async (req, res) => {
     return res.json({ success: true });
   } catch (err) {
     console.error('POST /api/invoices/:id/track error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to log invoice activity' });
   }
 });
 
@@ -746,7 +801,7 @@ router.post('/:id/dispute', setInvoiceTenantContext, async (req, res) => {
     return res.json(result);
   } catch (err) {
     console.error('POST /api/invoices/:id/dispute error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to submit invoice dispute' });
   }
 });
 
@@ -772,7 +827,7 @@ router.get('/disputes/all', authenticate, requireFinanceReadAccess, async (req, 
     return res.json({ success: true, disputes: result.rows });
   } catch (err) {
     console.error('GET /api/invoices/disputes/all error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -818,7 +873,7 @@ router.patch('/disputes/:disputeId/resolve', authenticate, async (req, res) => {
     return res.json({ success: true, dispute });
   } catch (err) {
     console.error('PATCH /api/invoices/disputes/:disputeId/resolve error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -840,13 +895,8 @@ router.get('/:id/pdf', setInvoiceTenantContext, async (req, res) => {
 
     const invoice = invRes.rows[0];
 
-    const sessionToken = req.headers.authorization?.startsWith('Bearer ')
-      ? req.headers.authorization.split(' ')[1]
-      : req.cookies?.access_token || req.cookies?.user_access_token || req.cookies?.customer_access_token;
-    let session = null;
-    if (sessionToken) {
-      try { session = jwt.verify(sessionToken, process.env.JWT_SECRET); } catch (_) { /* handled by normal access verifier */ }
-    }
+    const sessionToken = extractBearerOrCookieToken(req);
+    const session = sessionToken ? verifyAnyInvoiceToken(sessionToken) : null;
     if (String(session?.role || '').toLowerCase() === 'employee' && invoice.invoice_type === 'production') {
       const employeeId = session.userId || session.id;
       const allowed = employeeId && ['issued','sent','viewed','partially_paid','paid'].includes(String(invoice.status || '').toLowerCase())
@@ -931,8 +981,12 @@ router.post('/:id/send-whatsapp', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Customer phone number is required' });
     }
 
-    const signedToken = generateInvoiceToken(invoice.id, invoice.company_id, '30d');
-    const invoiceLink = `https://www.prozync.in/customer/invoices/${invoice.id}?token=${signedToken}`;
+    const downloadToken = await createInvoiceDownloadToken({
+      redisClient,
+      invoiceId: invoice.id,
+      companyId: invoice.company_id,
+    });
+    const invoiceLink = `https://www.prozync.in/customer/invoices/${invoice.id}?token=${downloadToken}`;
 
     const result = await whatsappService.sendWhatsAppTemplateMessage(
       targetPhone,
@@ -974,7 +1028,7 @@ router.post('/:id/send-whatsapp', authenticate, async (req, res) => {
     });
   } catch (err) {
     console.error('POST /api/invoices/:id/send-whatsapp error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -1000,8 +1054,12 @@ router.post('/:id/send-email', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Customer email address is required' });
     }
 
-    const signedToken = generateInvoiceToken(invoice.id, invoice.company_id, '30d');
-    const signedPdfUrl = `https://api.prozync.in/api/invoices/${invoice.id}/pdf?token=${signedToken}`;
+    const downloadToken = await createInvoiceDownloadToken({
+      redisClient,
+      invoiceId: invoice.id,
+      companyId: invoice.company_id,
+    });
+    const signedPdfUrl = `https://api.prozync.in/api/invoices/${invoice.id}/pdf?token=${downloadToken}`;
 
     // Trigger Email Notification (Issue 8 Requirement)
     let emailResult = { success: true, messageId: `msg_${Date.now()}` };
@@ -1042,7 +1100,7 @@ router.post('/:id/send-email', authenticate, async (req, res) => {
     });
   } catch (err) {
     console.error('POST /api/invoices/:id/send-email error:', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 

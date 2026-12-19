@@ -12,7 +12,11 @@ const jwt = require('jsonwebtoken');
 
 // Multi-role test accounts
 const TEST_COMPANY_ID = 9999;
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_jwt_secret_32_bytes_long!!';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error('JWT_SECRET env var is required to run verify_live_notifications_runtime.js');
+  process.exit(1);
+}
 
 const USERS = {
   owner: { id: '00000000-0000-0000-0000-000000000091', role: 'owner', name: 'Verification Owner', email: 'owner_notif@smarterp.io' },

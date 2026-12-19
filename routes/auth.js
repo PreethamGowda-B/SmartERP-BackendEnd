@@ -70,9 +70,22 @@ const googleCallback = process.env.GOOGLE_CALLBACK_URL
   || `${backendDomain}/api/v1/auth/google/callback`;
 
 // ─── Cryptographic OAuth State Helpers (Anti-Tampering & Anti-Privilege Escalation) ───
+function getOAuthStateSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret || typeof secret !== 'string' || secret.trim().length < 16) {
+    return null;
+  }
+  return secret;
+}
+
 function generateSignedOAuthState(payload) {
+  const secret = getOAuthStateSecret();
+  if (!secret) {
+    const err = new Error('OAuth state signing secret (JWT_SECRET) is not configured');
+    err.code = 'OAUTH_CONFIG_MISSING';
+    throw err;
+  }
   const payloadStr = JSON.stringify(payload);
-  const secret = process.env.JWT_SECRET || 'smarterp_oauth_fallback_secret';
   const sig = crypto.createHmac('sha256', secret).update(payloadStr).digest('hex');
   return Buffer.from(JSON.stringify({ p: payloadStr, s: sig })).toString('base64');
 }
@@ -80,12 +93,13 @@ function generateSignedOAuthState(payload) {
 function parseAndVerifyOAuthState(rawState) {
   const fallback = { type: 'staff', role: 'owner', company_code: null };
   if (!rawState || typeof rawState !== 'string') return fallback;
+  const secret = getOAuthStateSecret();
+  if (!secret) return fallback;
   try {
     const parsed = JSON.parse(Buffer.from(rawState, 'base64').toString('utf8'));
     let payload = null;
 
     if (parsed && typeof parsed.p === 'string' && typeof parsed.s === 'string') {
-      const secret = process.env.JWT_SECRET || 'smarterp_oauth_fallback_secret';
       const expected = crypto.createHmac('sha256', secret).update(parsed.p).digest('hex');
       const sigBufExpected = Buffer.from(expected, 'utf8');
       const sigBufActual = Buffer.from(parsed.s, 'utf8');
@@ -394,7 +408,14 @@ router.get('/google/callback', (req, res, next) => {
             ACCESS_SECRET,
             { expiresIn: '15m' }
           );
-          return res.redirect(`${CUSTOMER_PORTAL}/onboarding?token=${tempToken}`);
+          res.cookie('customer_onboarding_token', tempToken, {
+            httpOnly: true,
+            sameSite: 'none',
+            secure: true,
+            path: '/',
+            maxAge: 15 * 60 * 1000,
+          });
+          return res.redirect(`${CUSTOMER_PORTAL}/onboarding`);
         }
 
         // Existing customer with company — issue JWT cookies and redirect
@@ -593,14 +614,35 @@ router.post("/send-otp", async (req, res) => {
   const normalizedEmail = String(email).toLowerCase().trim();
   const actionType = String(type || purpose || "general").toLowerCase().trim();
 
+  // In-memory fallback throttle when Redis is unavailable (prevents fail-open OTP abuse)
+  const localOtpSendMap = router._localOtpSendMap || (router._localOtpSendMap = new Map());
+  const localCheckAndIncrement = (map, key, limit, windowMs) => {
+    const now = Date.now();
+    const entry = map.get(key);
+    if (!entry || entry.resetAt <= now) {
+      map.set(key, { count: 1, resetAt: now + windowMs });
+      if (map.size > 5000) {
+        for (const [k, v] of map) {
+          if (v.resetAt <= now) map.delete(k);
+        }
+      }
+      return { allowed: true, retryAfter: Math.ceil(windowMs / 1000) };
+    }
+    entry.count += 1;
+    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return { allowed: entry.count <= limit, retryAfter };
+  };
+
   // 🛡️ Rate Limiting (5 requests per 10 minutes) — atomic INCR prevents burst race conditions
   const otpLimitKey = `otp_attempts:${normalizedEmail}`;
+  let rateCheckedInRedis = false;
   if (redisClient && redisClient.status === 'ready') {
     try {
       const attempts = await redisClient.incr(otpLimitKey);
       if (attempts === 1) {
         await redisClient.expire(otpLimitKey, 600);
       }
+      rateCheckedInRedis = true;
       if (attempts > 5) {
         const ttl = await redisClient.ttl(otpLimitKey);
         const minutesLeft = Math.ceil(Math.max(1, ttl) / 60);
@@ -611,6 +653,15 @@ router.post("/send-otp", async (req, res) => {
       }
     } catch (err) {
       console.warn("⚠️ Rate limit check failed (Redis):", err.message);
+    }
+  }
+  if (!rateCheckedInRedis) {
+    const fallback = localCheckAndIncrement(localOtpSendMap, otpLimitKey, 5, 10 * 60 * 1000);
+    if (!fallback.allowed) {
+      return res.status(429).json({
+        message: "You have reached the request limit. Please try again shortly.",
+        retryAfter: fallback.retryAfter,
+      });
     }
   }
 
@@ -673,15 +724,35 @@ router.post("/verify-otp", async (req, res) => {
     return res.status(400).json({ message: "Valid email and 6-digit verification code are required." });
   }
 
-  // Rate Limiting per email (max 5 verification attempts)
+  // Atomic Rate Limiting per email (max 5 verification attempts per 10 min)
+  // Uses atomic INCR BEFORE lookup so parallel requests cannot race past the limit,
+  // and falls back to an in-memory map when Redis is unavailable (no fail-open).
   const attemptKey = `email_verify_otp_attempts:${normalizedEmail}`;
+  let verifyRateChecked = false;
   if (redisClient && redisClient.status === "ready") {
     try {
-      const attempts = await redisClient.get(attemptKey);
-      if (attempts && parseInt(attempts, 10) >= 5) {
+      const attempts = await redisClient.incr(attemptKey);
+      if (attempts === 1) {
+        await redisClient.expire(attemptKey, 600);
+      }
+      verifyRateChecked = true;
+      if (attempts > 5) {
         return res.status(429).json({ message: "Too many failed attempts. Please request a new verification code." });
       }
     } catch (_) {}
+  }
+  if (!verifyRateChecked) {
+    const localVerifyMap = router._localOtpVerifyMap || (router._localOtpVerifyMap = new Map());
+    const now = Date.now();
+    const entry = localVerifyMap.get(attemptKey);
+    if (!entry || entry.resetAt <= now) {
+      localVerifyMap.set(attemptKey, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    } else {
+      entry.count += 1;
+      if (entry.count > 5) {
+        return res.status(429).json({ message: "Too many failed attempts. Please request a new verification code." });
+      }
+    }
   }
 
   try {
@@ -741,6 +812,7 @@ router.post("/verify-otp", async (req, res) => {
         await redisClient.del(attemptKey);
       } catch (_) {}
     }
+    router._localOtpVerifyMap?.delete(attemptKey);
 
     return res.json({ ok: true, message: "Email verified successfully." });
   } catch (err) {
@@ -1144,17 +1216,19 @@ router.post("/signup", [
 });
 
 // ---------------------------------------------
-// ✅ Check if email is already registered (used before OTP send to give early feedback)
+// ✅ Check if email is already registered (anti-enumeration hardened)
+// Returns a consistent non-disclosing response so callers cannot probe
+// which email addresses exist in the platform.
 // ---------------------------------------------
 router.post("/check-email", async (req, res) => {
   const { email } = req.body;
-  if (!email) return res.status(400).json({ message: "Email is required" });
-  try {
-    const result = await pool.query("SELECT id FROM users WHERE email = $1", [email.toLowerCase()]);
-    res.json({ exists: result.rows.length > 0 });
-  } catch (err) {
-    res.status(500).json({ message: "Server error" });
+  if (!email || typeof email !== "string" || !email.includes("@")) {
+    return res.status(400).json({ message: "Valid email is required" });
   }
+  return res.json({
+    ok: true,
+    message: "Please proceed with email verification to continue registration.",
+  });
 });
 
 // ---------------------------------------------
@@ -1172,16 +1246,53 @@ router.post("/login", async (req, res) => {
   const { emitSecurityEvent, SECURITY_EVENT_TYPES } = require("../utils/securityEmitter");
 
   // 🛡️ M-2 Fix: Brute-Force Rate Limiting (Max 10 attempts per 10 minutes per IP/Account)
+  // NOTE: When Redis is unavailable, falls back to a bounded per-process Map keyed by
+  // SHA-256 of the normalized account identifier (no raw emails retained in memory).
+  // Per-process fallback is NOT equivalent to shared distributed enforcement across workers.
   const clientIp = req.ip || req.headers?.['x-forwarded-for'] || '127.0.0.1';
+  const accKeyHash = crypto.createHash('sha256').update(identifier).digest('hex');
   const ipThrottleKey = `login_ip_limit:${clientIp}`;
-  const accThrottleKey = `login_acc_limit:${identifier}`;
+  const accThrottleKey = `login_acc_limit:${accKeyHash}`;
+  const localLoginMap = router._localLoginThrottleMap || (router._localLoginThrottleMap = new Map());
+  const LOGIN_WINDOW_MS = 600 * 1000;
+  const MAX_LOCAL_LOGIN_KEYS = 5000;
 
+  const getLocalHits = (key) => {
+    const entry = localLoginMap.get(key);
+    if (!entry || entry.resetAt <= Date.now()) {
+      localLoginMap.delete(key);
+      return 0;
+    }
+    return entry.count;
+  };
+  const incLocalHits = (key) => {
+    const now = Date.now();
+    const entry = localLoginMap.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (localLoginMap.size >= MAX_LOCAL_LOGIN_KEYS) {
+        for (const [k, v] of localLoginMap) {
+          if (v.resetAt <= now) localLoginMap.delete(k);
+        }
+        if (localLoginMap.size >= MAX_LOCAL_LOGIN_KEYS) {
+          const oldest = localLoginMap.keys().next().value;
+          if (oldest !== undefined) localLoginMap.delete(oldest);
+        }
+      }
+      localLoginMap.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+      return 1;
+    }
+    entry.count += 1;
+    return entry.count;
+  };
+
+  let loginRateCheckedInRedis = false;
   if (redisClient && redisClient.status === 'ready') {
     try {
       const [ipAttempts, accAttempts] = await Promise.all([
         redisClient.get(ipThrottleKey),
         redisClient.get(accThrottleKey)
       ]);
+      loginRateCheckedInRedis = true;
 
       if (parseInt(ipAttempts || '0', 10) >= 10 || parseInt(accAttempts || '0', 10) >= 10) {
         emitSecurityEvent({
@@ -1192,18 +1303,24 @@ router.post("/login", async (req, res) => {
           endpoint: '/api/auth/login',
           httpMethod: 'POST',
           statusCode: 429,
-          metadata: { reason: 'rate_limited_brute_force', identifier }
+          metadata: { reason: 'rate_limited_brute_force' }
         });
-        return res.status(429).json({ 
-          message: "Too many login attempts. Please wait a few minutes before trying again." 
+        return res.status(429).json({
+          message: "Too many login attempts. Please wait a few minutes before trying again."
         });
       }
     } catch (redisErr) {
       console.warn("Login rate limit check non-fatal warning:", redisErr.message);
     }
   }
+  if (!loginRateCheckedInRedis && (getLocalHits(ipThrottleKey) >= 10 || getLocalHits(accThrottleKey) >= 10)) {
+    return res.status(429).json({
+      message: "Too many login attempts. Please wait a few minutes before trying again."
+    });
+  }
 
   const recordFailedAttempt = async () => {
+    let recordedInRedis = false;
     if (redisClient && redisClient.status === 'ready') {
       try {
         const multi = redisClient.multi();
@@ -1212,7 +1329,12 @@ router.post("/login", async (req, res) => {
         multi.incr(accThrottleKey);
         multi.expire(accThrottleKey, 600);
         await multi.exec();
+        recordedInRedis = true;
       } catch (_) {}
+    }
+    if (!recordedInRedis) {
+      incLocalHits(ipThrottleKey);
+      incLocalHits(accThrottleKey);
     }
   };
 
@@ -2308,7 +2430,7 @@ router.post('/logout-all', authenticateToken, async (req, res) => {
       const families = result.rows.map((r) => r.token_family).filter(Boolean);
       await Promise.all([
         ...families.map((sid) => redisClient.set(`revoked_sid:${sid}`, '1', 'EX', 3600)),
-        ...(!keepCurrent ? [redisClient.set(`token_revoked:${userId}`, String(Math.floor(Date.now() / 1000)), 'EX', 3600)] : []),
+        ...(!keepCurrent ? [redisClient.set(`token_revoked:${userId}`, Date.now().toString(), 'EX', 86400)] : []),
       ]).catch(() => {});
     }
     return res.json({ success: true, revokedCount: result.rows.length });

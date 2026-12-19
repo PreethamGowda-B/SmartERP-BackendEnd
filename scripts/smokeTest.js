@@ -13,7 +13,12 @@ function extractCookie(res) {
 
 async function run() {
   console.log('Running smoke tests against', base);
-  const login = await fetch(base + '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'admin@example.com', password: 'admin123' }), headers: { 'Content-Type': 'application/json' } });
+  const testEmail = process.env.SMOKE_TEST_EMAIL;
+  const testPassword = process.env.SMOKE_TEST_PASSWORD;
+  if (!testEmail || !testPassword) {
+    throw new Error('SMOKE_TEST_EMAIL and SMOKE_TEST_PASSWORD env vars are required');
+  }
+  const login = await fetch(base + '/api/auth/login', { method: 'POST', body: JSON.stringify({ email: testEmail, password: testPassword }), headers: { 'Content-Type': 'application/json' } });
   if (!login.ok) throw new Error('Login failed: ' + login.status);
   const body = await login.json();
   console.log('Login OK, user:', body.user.email);

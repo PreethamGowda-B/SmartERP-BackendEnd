@@ -82,7 +82,8 @@ router.get('/profile', authenticateToken, async (req, res) => {
         const result = await pool.query(
             `SELECT id, name, email, role,
                     COALESCE(phone, '') AS phone,
-                    COALESCE(notification_prefs, '{}'::jsonb) AS notification_prefs
+                    COALESCE(notification_prefs, '{}'::jsonb) AS notification_prefs,
+                    NULLIF(to_jsonb(users)->>'avatar_url', '') AS avatar_url
              FROM users WHERE id = $1`,
             [userId]
         );
@@ -301,6 +302,116 @@ router.put('/company', authenticateToken, async (req, res) => {
     } catch (err) {
         console.error('PUT /settings/company error:', err.message);
         res.status(500).json({ message: "An internal server error occurred. Please try again." });
+    }
+});
+
+// ─── POST /api/settings/avatar (Authenticated self-only profile photo upload) ─
+const multer = require('multer');
+const crypto = require('crypto');
+const { cloudinary, hasCloudinaryConfig, deleteCloudinaryAsset } = require('../config/cloudinary');
+const { requireValidFileSignature } = require('../utils/fileValidation');
+
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+const avatarUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: AVATAR_MAX_BYTES, files: 1 },
+    fileFilter: (_req, file, cb) => {
+        const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+        if (allowed.includes(String(file.mimetype || '').toLowerCase())) {
+            return cb(null, true);
+        }
+        return cb(new Error('Only JPG, PNG, and WebP profile images are allowed.'));
+    },
+});
+
+router.post(
+    '/avatar',
+    authenticateToken,
+    (req, res, next) => {
+        avatarUpload.single('avatar')(req, res, (err) => {
+            if (err) {
+                return res.status(400).json({ message: err.message || 'Invalid profile image upload.' });
+            }
+            next();
+        });
+    },
+    requireValidFileSignature({
+        allowedMimes: ['image/jpeg', 'image/png', 'image/webp'],
+        fieldName: 'avatar',
+        required: true,
+    }),
+    async (req, res) => {
+        const userId = req.user.userId || req.user.id;
+        const companyId = req.user.companyId || req.user.company_id || 'platform';
+        if (!hasCloudinaryConfig) {
+            return res.status(503).json({ message: 'Image storage is not configured.' });
+        }
+        try {
+            const oldRes = await pool.query(
+                "SELECT NULLIF(to_jsonb(u)->>'avatar_url', '') AS avatar_url FROM users u WHERE u.id = $1 LIMIT 1",
+                [userId]
+            );
+            const oldUrl = oldRes.rows[0]?.avatar_url || null;
+
+            const uploadResult = await new Promise((resolve, reject) => {
+                const stream = cloudinary.uploader.upload_stream(
+                    {
+                        folder: `smarterp/avatars/${companyId}`,
+                        resource_type: 'image',
+                        public_id: `avatar_${userId}_${crypto.randomUUID()}`,
+                        transformation: [{ width: 400, height: 400, crop: 'fill', gravity: 'face', quality: 'auto' }],
+                    },
+                    (error, result) => {
+                        if (error) reject(error);
+                        else resolve(result);
+                    }
+                );
+                stream.end(req.file.buffer);
+            });
+
+            const avatarUrl = uploadResult.secure_url;
+            await pool.query(
+                'UPDATE users SET avatar_url = $1 WHERE id = $2',
+                [avatarUrl, userId]
+            );
+
+            if (oldUrl) {
+                await deleteCloudinaryAsset(oldUrl).catch(() => {});
+            }
+
+            return res.json({ success: true, avatar_url: avatarUrl });
+        } catch (err) {
+            if (err && err.code === '42703') {
+                return res.status(503).json({ message: 'Profile photo storage migration (061_user_avatar_url.sql) is pending.' });
+            }
+            console.error('POST /settings/avatar error:', err.message);
+            return res.status(500).json({ message: 'Failed to upload profile photo.' });
+        }
+    }
+);
+
+// ─── DELETE /api/settings/avatar (Remove own profile photo) ───────────────────
+router.delete('/avatar', authenticateToken, async (req, res) => {
+    const userId = req.user.userId || req.user.id;
+    try {
+        const oldRes = await pool.query(
+            "SELECT NULLIF(to_jsonb(u)->>'avatar_url', '') AS avatar_url FROM users u WHERE u.id = $1 LIMIT 1",
+            [userId]
+        );
+        const oldUrl = oldRes.rows[0]?.avatar_url || null;
+
+        await pool.query('UPDATE users SET avatar_url = NULL WHERE id = $1', [userId]);
+
+        if (oldUrl) {
+            await deleteCloudinaryAsset(oldUrl).catch(() => {});
+        }
+        return res.json({ success: true, avatar_url: null });
+    } catch (err) {
+        if (err && err.code === '42703') {
+            return res.status(503).json({ message: 'Profile photo storage migration (061_user_avatar_url.sql) is pending.' });
+        }
+        console.error('DELETE /settings/avatar error:', err.message);
+        return res.status(500).json({ message: 'Failed to remove profile photo.' });
     }
 });
 

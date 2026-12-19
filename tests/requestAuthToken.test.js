@@ -29,14 +29,14 @@ test('explicit Superadmin routes retain their existing Superadmin-cookie behavio
   assert.equal(token, 'admin-session');
 });
 
-test('query-token authentication remains available for existing SSE routes', () => {
+test('query-token authentication is rejected across API and SSE routes', () => {
   const token = selectRequestAuthToken({
-    originalUrl: '/api/attendance/stream',
+    originalUrl: '/api/attendance/stream?token=sse-session',
     headers: {},
     query: { token: 'sse-session' },
     cookies: {},
   });
-  assert.equal(token, 'sse-session');
+  assert.equal(token, null);
 });
 
 test('notifications SSE ignores query tokens and uses the authenticated staff cookie', () => {

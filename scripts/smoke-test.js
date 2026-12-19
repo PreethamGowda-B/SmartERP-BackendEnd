@@ -9,7 +9,11 @@
 
 const BASE_URL = process.env.API_URL || 'https://api.prozync.in';
 const TEST_EMAIL = `smoketest_${Date.now()}@mailinator.com`;
-const TEST_PASSWORD = 'SmokeTest@2025!';
+const TEST_PASSWORD = process.env.SMOKE_TEST_PASSWORD;
+if (!TEST_PASSWORD) {
+  console.error('SMOKE_TEST_PASSWORD env var is required to run smoke-test.js');
+  process.exit(1);
+}
 const TEST_COMPANY = `SmokeTestCo_${Date.now()}`;
 
 let passed = 0;

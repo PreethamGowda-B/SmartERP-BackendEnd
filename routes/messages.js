@@ -39,7 +39,7 @@ const uploadMiddleware = multer({
 // Stream public/inline message media (photos, voice notes, attachments)
 // Defined before authentication middleware so <img> and <audio> tags render without auth headers.
 function authenticateMediaRequest(req, res, next) {
-  const candidateToken = selectRequestAuthToken(req) || req.cookies?.customer_access_token || req.query?.token;
+  const candidateToken = selectRequestAuthToken(req) || req.cookies?.customer_access_token;
   if (!candidateToken) {
     return res.status(401).json({ message: 'Not authenticated' });
   }

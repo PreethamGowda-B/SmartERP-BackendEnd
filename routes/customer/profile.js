@@ -20,7 +20,8 @@ router.get('/', async (req, res) => {
     const result = await pool.query(
       `SELECT
          id, name, email, phone, company_id,
-         auth_provider, is_verified, created_at
+         auth_provider, is_verified, created_at,
+         NULLIF(to_jsonb(customers)->>'avatar_url', '') AS avatar_url
        FROM customers
        WHERE id = $1`,
       [customerId]
@@ -160,6 +161,115 @@ router.post('/deletion/confirm', async (req, res) => {
     }
     console.error('❌ Error executing customer deletion:', err.message);
     res.status(500).json({ success: false, message: 'Server error executing account deletion' });
+  }
+});
+
+// ─── POST /avatar — Customer profile photo upload (self-only) ────────────────
+const multer = require('multer');
+const crypto = require('crypto');
+const { cloudinary, hasCloudinaryConfig, deleteCloudinaryAsset } = require('../../config/cloudinary');
+const { requireValidFileSignature } = require('../../utils/fileValidation');
+
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: AVATAR_MAX_BYTES, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+    if (allowed.includes(String(file.mimetype || '').toLowerCase())) {
+      return cb(null, true);
+    }
+    return cb(new Error('Only JPG, PNG, and WebP profile images are allowed.'));
+  },
+});
+
+router.post(
+  '/avatar',
+  (req, res, next) => {
+    avatarUpload.single('avatar')(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ message: err.message || 'Invalid profile image upload.' });
+      }
+      next();
+    });
+  },
+  requireValidFileSignature({
+    allowedMimes: ['image/jpeg', 'image/png', 'image/webp'],
+    fieldName: 'avatar',
+    required: true,
+  }),
+  async (req, res) => {
+    const customerId = req.customer.id;
+    const companyId = req.customer.companyId || req.customer.company_id || 'customers';
+    if (!hasCloudinaryConfig) {
+      return res.status(503).json({ message: 'Image storage is not configured.' });
+    }
+    try {
+      const oldRes = await pool.query(
+        "SELECT NULLIF(to_jsonb(c)->>'avatar_url', '') AS avatar_url FROM customers c WHERE c.id = $1 LIMIT 1",
+        [customerId]
+      );
+      const oldUrl = oldRes.rows[0]?.avatar_url || null;
+
+      const uploadResult = await new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+          {
+            folder: `smarterp/avatars/customers/${companyId}`,
+            resource_type: 'image',
+            public_id: `cust_avatar_${customerId}_${crypto.randomUUID()}`,
+            transformation: [{ width: 400, height: 400, crop: 'fill', gravity: 'face', quality: 'auto' }],
+          },
+          (error, result) => {
+            if (error) reject(error);
+            else resolve(result);
+          }
+        );
+        stream.end(req.file.buffer);
+      });
+
+      const avatarUrl = uploadResult.secure_url;
+      await pool.query(
+        'UPDATE customers SET avatar_url = $1 WHERE id = $2',
+        [avatarUrl, customerId]
+      );
+
+      if (oldUrl) {
+        await deleteCloudinaryAsset(oldUrl).catch(() => {});
+      }
+
+      return res.json({ success: true, avatar_url: avatarUrl });
+    } catch (err) {
+      if (err && err.code === '42703') {
+        return res.status(503).json({ message: 'Profile photo storage migration (061_user_avatar_url.sql) is pending.' });
+      }
+      console.error('POST /customer/profile/avatar error:', err.message);
+      return res.status(500).json({ message: 'Failed to upload profile photo.' });
+    }
+  }
+);
+
+// ─── DELETE /avatar — Remove own customer profile photo ───────────────────────
+router.delete('/avatar', async (req, res) => {
+  const customerId = req.customer.id;
+  try {
+    const oldRes = await pool.query(
+      "SELECT NULLIF(to_jsonb(c)->>'avatar_url', '') AS avatar_url FROM customers c WHERE c.id = $1 LIMIT 1",
+      [customerId]
+    );
+    const oldUrl = oldRes.rows[0]?.avatar_url || null;
+
+    await pool.query('UPDATE customers SET avatar_url = NULL WHERE id = $1', [customerId]);
+
+    if (oldUrl) {
+      await deleteCloudinaryAsset(oldUrl).catch(() => {});
+    }
+    return res.json({ success: true, avatar_url: null });
+  } catch (err) {
+    if (err && err.code === '42703') {
+      return res.status(503).json({ message: 'Profile photo storage migration (061_user_avatar_url.sql) is pending.' });
+    }
+    console.error('DELETE /customer/profile/avatar error:', err.message);
+    return res.status(500).json({ message: 'Failed to remove profile photo.' });
   }
 });
 

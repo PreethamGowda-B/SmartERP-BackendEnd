@@ -27,27 +27,39 @@ router.post('/pay', authenticateToken, requireOwnerOrAdmin, async (req, res) => 
     return res.status(400).json({ success: false, error: 'payrollEntryId is required' });
   }
 
+  let client;
   try {
-    // Verify the payroll entry belongs to this company before touching it
-    const entryCheck = await pool.query(
-      `SELECT pe.id, p.payroll_month, p.payroll_year FROM payroll_entries pe
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    // Lock the payroll entry row inside the transaction to prevent concurrent duplicate payouts
+    const entryCheck = await client.query(
+      `SELECT pe.id, pe.status, p.payroll_month, p.payroll_year FROM payroll_entries pe
        JOIN payroll p ON p.id = pe.payroll_id
-       WHERE pe.id = $1 AND p.company_id::text = $2`,
+       WHERE pe.id = $1 AND p.company_id::text = $2
+       FOR UPDATE OF pe`,
       [payrollEntryId, String(companyId)]
     );
 
     if (entryCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ success: false, error: 'Payroll entry not found or access denied' });
     }
 
     const entry = entryCheck.rows[0];
-    const auditResult = await pool.query(
+    if (String(entry.status || '').toLowerCase() === 'paid') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'Payroll entry has already been paid.' });
+    }
+
+    const auditResult = await client.query(
       `SELECT id::text FROM payroll_validation_runs
         WHERE company_id::text = $1::text AND month = $2 AND year = $3
         ORDER BY created_at DESC, id DESC LIMIT 1`,
       [String(companyId), entry.payroll_month, entry.payroll_year]
     );
     if (!auditResult.rows.length) {
+      await client.query('ROLLBACK');
       return res.status(409).json({ success: false, error: 'Payout blocked: run and approve the current payroll audit first.' });
     }
     const audit = await PayrollValidationService.getRunDetails({ companyId, runId: auditResult.rows[0].id });
@@ -57,20 +69,25 @@ router.post('/pay', authenticateToken, requireOwnerOrAdmin, async (req, res) => 
       && checks.every((check) => !['unable_to_validate', 'not_applicable'].includes(check.status));
     if (!audit?.run?.is_approved || !['passed', 'needs_review', 'failed'].includes(audit.run.audit_status) || Number(audit.run.checks_executed) !== 7
       || !checksComplete || audit.run.is_stale || criticalUnresolved) {
+      await client.query('ROLLBACK');
       return res.status(409).json({ success: false, error: 'Payout blocked: a current, complete audit with no unresolved critical findings is required.' });
     }
 
-    const result = await pool.query(
+    const result = await client.query(
       'INSERT INTO payroll_payments (payroll_entry_id, paid_at, method, reference) VALUES ($1, NOW(), $2, $3) RETURNING *',
       [payrollEntryId, method || null, reference || null]
     );
-    await pool.query('UPDATE payroll_entries SET status = $1 WHERE id = $2', ['paid', payrollEntryId]);
+    await client.query('UPDATE payroll_entries SET status = $1 WHERE id = $2', ['paid', payrollEntryId]);
+    await client.query('COMMIT');
 
     logger.business("PAYMENT_RECEIVED", { payrollEntryId, companyId, paymentId: result.rows[0].id, method });
     res.json({ success: true, data: result.rows[0], error: null });
   } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('payments POST /pay error:', err.message);
     res.status(500).json({ success: false, error: 'Server error' });
+  } finally {
+    if (client) client.release();
   }
 });
 

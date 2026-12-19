@@ -1097,8 +1097,16 @@ router.post('/users/:id/reset-password', async (req, res) => {
   const { id } = req.params;
   const { new_password } = req.body;
 
-  if (typeof new_password !== 'string' || new_password.length < 8) {
-    return res.status(400).json({ message: 'new_password must be at least 8 characters' });
+  if (
+    typeof new_password !== 'string' ||
+    new_password.length < 10 ||
+    !/[A-Z]/.test(new_password) ||
+    !/[0-9]/.test(new_password) ||
+    !/[^A-Za-z0-9]/.test(new_password)
+  ) {
+    return res.status(400).json({
+      message: 'new_password must be at least 10 characters and include an uppercase letter, a number, and a special character.',
+    });
   }
 
   try {
@@ -1111,8 +1119,12 @@ router.post('/users/:id/reset-password', async (req, res) => {
     );
     if (result.rows.length === 0) return res.status(404).json({ message: 'User not found' });
 
-    // Revoke all refresh tokens for security
-    await pool.query('UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = $1', [id]).catch(() => {});
+    // Revoke all refresh tokens and immediately invalidate existing access tokens
+    if (redisClient && redisClient.status === 'ready') {
+      await redisClient.set(`token_revoked:${id}`, Date.now().toString(), 'EX', 86400).catch(() => {});
+      await redisClient.del(`user_active:${id}`).catch(() => {});
+    }
+    await pool.query('UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1 AND revoked = FALSE', [id]).catch(() => {});
 
     console.log(`🛡️ SuperAdmin reset password for user id=${result.rows[0].id}`);
     res.json({ ok: true, message: `Password reset for ${result.rows[0].name}` });

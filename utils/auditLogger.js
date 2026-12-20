@@ -44,12 +44,13 @@ async function logJobAudit({
         ipAddress,
       ]
     );
-    // Mirror into unified system activities audit trail
+    // Mirror into unified system activities audit trail (include company_id for RLS)
     await pool.query(
-      `INSERT INTO activities (user_id, action, details, created_at)
-       VALUES ($1, $2, $3, NOW())`,
+      `INSERT INTO activities (user_id, company_id, activity_type, action, details, created_at)
+       VALUES ($1, $2, $3, $3, $4, NOW())`,
       [
         userId || '00000000-0000-0000-0000-000000000000',
+        String(companyId),
         action,
         JSON.stringify({ companyId, jobId, userRole, oldState, newState, ipAddress, ...metadata }),
       ]

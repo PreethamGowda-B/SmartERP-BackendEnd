@@ -189,12 +189,12 @@ router.post("/:id/proof-of-work", authenticateToken, requireClockIn, loadPlan, c
     // Optionally update job status if stage indicates completion or in-progress
     if (inserted && stage === 'completed') {
       await pool.query(
-        `UPDATE jobs SET status = 'completed', progress = 100, updated_at = NOW() WHERE id::text = $1::text`,
+        `UPDATE jobs SET status = 'completed', progress = 100 WHERE id::text = $1::text`,
         [jobId]
       ).catch(() => {});
     } else if (inserted && stage === 'in_progress') {
       await pool.query(
-        `UPDATE jobs SET status = 'in_progress', updated_at = NOW() WHERE id::text = $1::text AND status = 'open'`,
+        `UPDATE jobs SET status = 'in_progress' WHERE id::text = $1::text AND status = 'open'`,
         [jobId]
       ).catch(() => {});
     }

@@ -352,7 +352,8 @@ router.get('/:id', authenticate, requireFinanceReadAccess, async (req, res) => {
     // optional fields through the row's JSON representation so a missing
     // address/phone/contact_email/settings column cannot fail invoice viewing.
     const compRes = await pool.query(
-      `SELECT c.id, c.company_name,
+      `SELECT c.id,
+              COALESCE(NULLIF(to_jsonb(c)->>'company_name', ''), NULLIF(to_jsonb(c)->>'name', '')) AS company_name,
               to_jsonb(c)->>'address' AS address,
               to_jsonb(c)->>'phone' AS phone,
               to_jsonb(c)->>'contact_email' AS contact_email,
@@ -363,10 +364,11 @@ router.get('/:id', authenticate, requireFinanceReadAccess, async (req, res) => {
     );
     const compRow = compRes.rows[0] || {};
     const s = compRow.settings || {};
+    const resolvedName = s.legal_name || s.company_name || s.name || compRow.company_name || '';
 
     const companyProfile = {
-      name: compRow.company_name || 'Business Enterprise',
-      legal_name: s.legal_name || compRow.company_name || 'Business Enterprise',
+      name: resolvedName || 'SmartERP',
+      legal_name: resolvedName || 'SmartERP',
       address: compRow.address || s.address || '',
       city: s.city || '',
       state: s.state || '',
@@ -920,13 +922,23 @@ router.get('/:id/pdf', setInvoiceTenantContext, async (req, res) => {
     const itemsRes = await pool.query(`SELECT * FROM invoice_items WHERE invoice_id = $1 AND company_id::text = $2::text`, [id, String(companyId)]);
 
     // Fetch company profile dynamically
-    const compRes = await pool.query(`SELECT id, company_name, address, phone, contact_email, settings FROM companies WHERE id = $1`, [invoice.company_id]);
+    const compRes = await pool.query(
+      `SELECT c.id,
+              COALESCE(NULLIF(to_jsonb(c)->>'company_name', ''), NULLIF(to_jsonb(c)->>'name', '')) AS company_name,
+              to_jsonb(c)->>'address' AS address,
+              to_jsonb(c)->>'phone' AS phone,
+              to_jsonb(c)->>'contact_email' AS contact_email,
+              to_jsonb(c)->'settings' AS settings
+       FROM companies c WHERE c.id = $1`,
+      [invoice.company_id]
+    );
     const compRow = compRes.rows[0] || {};
     const s = compRow.settings || {};
+    const resolvedName = s.legal_name || s.company_name || s.name || compRow.company_name || '';
 
     const companyProfile = {
-      name: compRow.company_name || 'Business Enterprise',
-      legal_name: s.legal_name || compRow.company_name || 'Business Enterprise',
+      name: resolvedName || 'SmartERP',
+      legal_name: resolvedName || 'SmartERP',
       address: compRow.address || s.address || '',
       city: s.city || '',
       state: s.state || '',

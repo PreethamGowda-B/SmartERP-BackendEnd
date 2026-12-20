@@ -4,6 +4,7 @@ const { getAvailableAiModelScopes, USER_MODEL_SCOPES } = require('./aiModelEntit
 
 const FAST_PATH_POLICIES = Object.freeze({
   assigned_jobs: Object.freeze({ scopes: ['general'], roles: ['employee'], boundary: 'assigned' }),
+  job_query: Object.freeze({ scopes: ['general'], roles: ['owner', 'admin', 'hr', 'employee'], boundary: 'role-dependent' }),
   completed_jobs: Object.freeze({ scopes: ['general'], roles: ['owner', 'admin', 'hr'], boundary: 'company' }),
   active_jobs: Object.freeze({ scopes: ['general'], roles: ['owner', 'admin', 'hr', 'employee'], boundary: 'role-dependent' }),
   attendance: Object.freeze({ scopes: ['attendance'], roles: ['owner', 'admin', 'hr', 'employee'], boundary: 'role-dependent' }),
@@ -40,7 +41,11 @@ function classifyAiFastPathIntent(prompt, role) {
   const normalizedRole = String(role || '').toLowerCase();
   const lower = text.toLowerCase();
 
-  if (normalizedRole === 'employee' && /\b(my|mine|assigned\s+to\s+me)\b/.test(lower) && /\b(jobs?|tasks?)\b/.test(lower)) {
+  if (
+    normalizedRole === 'employee' &&
+    /\b(jobs?|tasks?)\b/.test(lower) &&
+    /\b(my|mine|me|assigned\s+to\s+me|assigned\s+(?:jobs?|tasks?)\s+(?:to|for)\s+me)\b/.test(lower)
+  ) {
     return { key: 'assigned_jobs', protected: true, deterministic: true };
   }
 
@@ -95,6 +100,13 @@ function classifyAiFastPathIntent(prompt, role) {
   }
 
   if (/\b(active\s+jobs?|in[ -]?progress\s+jobs?)\b/i.test(text)) return { key: 'active_jobs', protected: true, deterministic: true };
+
+  // Route natural-language job/task questions (e.g. "jobs not accepted", "tell me about Hhhj",
+  // "pending jobs", "open jobs") to the AI orchestrator + JobsPlugin instead of blocking them.
+  // Strict tenant and employee-assignment scoping remain enforced inside JobsPlugin / AIDataService.
+  if (/\b(jobs?|tasks?)\b/i.test(text)) {
+    return { key: 'job_query', protected: true, deterministic: false, providerScopes: ['general'] };
+  }
 
   if (/\b(inventory|low\s+stock|stock|materials?)\b/i.test(text)) return { key: 'inventory', protected: true, deterministic: true };
 

@@ -469,15 +469,22 @@ router.get('/:id/invoice', async (req, res) => {
 
     // Fetch company branding
     const compRes = await pool.query(
-      `SELECT id, company_name, address, phone, contact_email, settings FROM companies WHERE id = $1`,
+      `SELECT c.id,
+              COALESCE(NULLIF(to_jsonb(c)->>'company_name', ''), NULLIF(to_jsonb(c)->>'name', '')) AS company_name,
+              to_jsonb(c)->>'address' AS address,
+              to_jsonb(c)->>'phone' AS phone,
+              to_jsonb(c)->>'contact_email' AS contact_email,
+              to_jsonb(c)->'settings' AS settings
+       FROM companies c WHERE c.id = $1`,
       [invoice.company_id]
     );
     const compRow = compRes.rows[0] || {};
     const s = compRow.settings || {};
+    const resolvedName = s.legal_name || s.company_name || s.name || compRow.company_name || '';
 
     const companyProfile = {
-      name: compRow.company_name || 'Business Enterprise',
-      legal_name: s.legal_name || compRow.company_name || 'Business Enterprise',
+      name: resolvedName || 'SmartERP',
+      legal_name: resolvedName || 'SmartERP',
       address: compRow.address || s.address || '',
       city: s.city || '',
       state: s.state || '',

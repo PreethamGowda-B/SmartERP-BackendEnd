@@ -23,7 +23,7 @@ class PDFInvoiceService {
       ? new Date(invoice.due_date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
       : 'On Receipt';
 
-    const companyName = company.legal_name || company.name || 'BUSINESS ENTERPRISE';
+    const companyName = company.legal_name || company.name || company.company_name || 'SmartERP';
     const companyLogo = company.logo_url ? `<img src="${company.logo_url}" style="max-height: 55px; max-width: 200px; margin-bottom: 8px;" alt="${companyName} Logo"/>` : '';
     const companyAddress = company.address ? `${company.address}${company.city ? ', ' + company.city : ''}${company.state ? ', ' + company.state : ''} ${company.pincode || ''}` : '';
 
@@ -273,7 +273,7 @@ class PDFInvoiceService {
       .replace(/[\\()]/g, '\\$&');
     const money = (value) => `INR ${Number(value || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     const date = (value) => new Date(value || Date.now()).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-    const companyName = company.legal_name || company.name || 'BUSINESS ENTERPRISE';
+    const companyName = company.legal_name || company.name || company.company_name || 'SmartERP';
     const pageWidth = 595.28;
     const pageHeight = 841.89;
     const margin = 42;

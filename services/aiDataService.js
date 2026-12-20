@@ -39,7 +39,7 @@ class AIDataService {
     const normalizedStatus = String(status || "").trim().toLowerCase();
     if (normalizedStatus) {
       if (normalizedStatus === "accepted") {
-        statusClause = ` AND (j.accepted_at IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`;
+        statusClause = ` AND (NULLIF(to_jsonb(j)->>'accepted_at', '') IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`;
       } else if (normalizedStatus === "active") {
         statusClause = ` AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`;
       } else if (normalizedStatus === "pending") {
@@ -97,7 +97,7 @@ class AIDataService {
 
     const normalizedStatus = String(status || "").trim().toLowerCase();
     if (normalizedStatus === "accepted") {
-      conditions.push(`(j.accepted_at IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`);
+      conditions.push(`(NULLIF(to_jsonb(j)->>'accepted_at', '') IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`);
     } else if (normalizedStatus === "active") {
       conditions.push(`LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`);
     } else if (normalizedStatus === "pending") {

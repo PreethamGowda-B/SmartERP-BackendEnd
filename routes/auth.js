@@ -1830,7 +1830,8 @@ router.get("/me", authenticateToken, async (req, res) => {
   const userId = req.user.userId || req.user.id;
   try {
     const result = await pool.query(
-        `SELECT id, name, email, role, company_id, company_code 
+        `SELECT id, name, email, role, company_id, company_code,
+                NULLIF(to_jsonb(users)->>'avatar_url', '') AS avatar_url
          FROM users WHERE id = $1`,
         [userId]
       );

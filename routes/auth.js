@@ -38,9 +38,12 @@ const {
 router.use(createAuthRouteRlsScope({ storage, crossTenantRoutes: STAFF_IDENTITY_LOOKUP_ROUTES }));
 
 
-// JWT secrets
+// JWT secrets (must come from stable environment configuration; never generate dynamically)
 const ACCESS_SECRET = process.env.JWT_SECRET;
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || ACCESS_SECRET;
+if (process.env.NODE_ENV === "production" && (!process.env.JWT_SECRET || !process.env.JWT_REFRESH_SECRET)) {
+  console.error("❌ CRITICAL: JWT_SECRET and JWT_REFRESH_SECRET must be set as persistent environment variables in production.");
+}
 
 // Cookie Names & Lifetimes
 const COOKIE_ACCESS_USER = "user_access_token";
@@ -1484,31 +1487,21 @@ router.post("/login", async (req, res) => {
       { expiresIn: REFRESH_EXPIRY }
     );
 
-    // Revoke all previous refresh tokens and save new token in a single CTE under explicit BYPASSRLS scope
-    const revokedFamilies = await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
-      const result = await pool.query(
-        `WITH revoked AS (
-           UPDATE refresh_tokens
-              SET revoked = TRUE, revoked_at = NOW()
-            WHERE user_id = $1::uuid AND revoked = FALSE
-           RETURNING token_family
-         ),
-         inserted AS (
-           INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
-           VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)
-           RETURNING id
-         )
-         SELECT token_family FROM revoked WHERE token_family IS NOT NULL`,
+    // Persist new multi-device session family in PostgreSQL without revoking other active devices.
+    // Prune only stale expired/revoked rows older than 7 days to keep refresh_tokens clean.
+    await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
+      await pool.query(
+        `DELETE FROM refresh_tokens
+          WHERE user_id = $1::uuid
+            AND (expires_at < NOW() OR (revoked = TRUE AND revoked_at < NOW() - INTERVAL '7 days'))`,
+        [user.id]
+      ).catch(() => {});
+      await pool.query(
+        `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
+         VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)`,
         [user.id, hashToken(refreshToken), tokenFamily, req.headers["user-agent"], req.ip]
       );
-      return result.rows.map((r) => r.token_family).filter(Boolean);
     });
-
-    if (redisClient && redisClient.status === 'ready' && revokedFamilies.length > 0) {
-      Promise.all(
-        revokedFamilies.map((sid) => redisClient.set(`revoked_sid:${sid}`, '1', 'EX', 3600))
-      ).catch(() => {});
-    }
 
     // Set Cookies based on role
     const isSuperAdmin = user.role === 'super_admin';
@@ -1652,10 +1645,13 @@ router.post("/refresh", async (req, res) => {
           res.cookie(accessCookieName, activeAccessToken, { ...cookieOpts, maxAge: ACCESS_MAX_AGE });
 
           console.log(`ℹ️ Served active session during concurrency grace window for ${user.email} (Family: ${activeFamily})`);
+          // Never echo back the already-revoked refresh token during grace window:
+          // returning it would cause the client to overwrite the newer rotated token
+          // and trigger a false-positive replay revocation on the next refresh.
           return res.json({
             ok: true,
             accessToken: activeAccessToken,
-            refreshToken: token,
+            graceWindow: true,
             isSuperAdmin
           });
         }
@@ -1873,19 +1869,21 @@ router.post("/logout", async (req, res) => {
 
         await logActivity(userId, "logout", req).catch(() => {});
 
-        if (redisClient && redisClient.status === 'ready') {
-          await redisClient.set(`token_revoked:${userId}`, Date.now().toString(), 'EX', 86400).catch(() => {});
+        // Single-device logout: revoke ONLY this session family, not other active devices.
+        // Global user revocation (`token_revoked:${userId}`) is reserved for /logout-all and password resets.
+        if (redisClient && redisClient.status === 'ready' && family) {
+          await redisClient.set(`revoked_sid:${family}`, '1', 'EX', 3600).catch(() => {});
         }
 
         // Revoke active token family strictly scoped to this user
         try {
           if (family) {
             await pool.query(
-              "UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = $1::uuid AND token_family = $2::uuid",
+              "UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1::uuid AND token_family = $2::uuid",
               [userId, family]
             ).catch(() => {});
           } else {
-            await pool.query("UPDATE refresh_tokens SET revoked = TRUE WHERE id = $1", [row.id]).catch(() => {});
+            await pool.query("UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE id = $1", [row.id]).catch(() => {});
           }
         } catch (revokeErr) {
           console.warn("Token revocation warning during logout (non-fatal):", revokeErr.message);
@@ -2348,26 +2346,29 @@ router.get('/sessions', authenticateToken, async (req, res) => {
     const currentSid = req.user.sid || null;
     const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
       pool.query(
-        `SELECT id, token_family, user_agent, ip_address, created_at,
+        `SELECT DISTINCT ON (COALESCE(token_family::text, id::text))
+                id, token_family, user_agent, ip_address, created_at,
                 COALESCE(last_activity_at, created_at) AS last_activity_at, expires_at
            FROM refresh_tokens
           WHERE user_id = $1::uuid
             AND revoked = FALSE
             AND expires_at > NOW()
-          ORDER BY COALESCE(last_activity_at, created_at) DESC, created_at DESC`,
+          ORDER BY COALESCE(token_family::text, id::text), COALESCE(last_activity_at, created_at) DESC, created_at DESC`,
         [userId]
       )
     );
-    const sessions = result.rows.map((row) => ({
-      id: row.id,
-      token_family: row.token_family,
-      user_agent: row.user_agent || 'Unknown device',
-      ip_address: row.ip_address || 'Unknown',
-      created_at: row.created_at,
-      last_activity_at: row.last_activity_at,
-      expires_at: row.expires_at,
-      is_current: Boolean(currentSid && row.token_family && String(row.token_family) === String(currentSid)),
-    }));
+    const sessions = result.rows
+      .map((row) => ({
+        id: row.id,
+        token_family: row.token_family,
+        user_agent: row.user_agent || 'Unknown device',
+        ip_address: row.ip_address || 'Unknown',
+        created_at: row.created_at,
+        last_activity_at: row.last_activity_at,
+        expires_at: row.expires_at,
+        is_current: Boolean(currentSid && row.token_family && String(row.token_family) === String(currentSid)),
+      }))
+      .sort((a, b) => Number(b.is_current) - Number(a.is_current) || new Date(b.last_activity_at).getTime() - new Date(a.last_activity_at).getTime());
     return res.json({ success: true, sessions });
   } catch (err) {
     console.error('GET /api/auth/sessions error:', err.message);
@@ -2382,15 +2383,30 @@ router.delete('/sessions/:id', authenticateToken, async (req, res) => {
     if (!Number.isInteger(sessionId) || sessionId <= 0) {
       return res.status(400).json({ message: 'Invalid session id.' });
     }
-    const result = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
-      pool.query(
+    const result = await storage.run({ isWebRequest: true, bypassRls: true }, async () => {
+      const target = await pool.query(
+        `SELECT id, token_family FROM refresh_tokens WHERE id = $1 AND user_id = $2::uuid LIMIT 1`,
+        [sessionId, userId]
+      );
+      if (!target.rows.length) return { rows: [] };
+      const family = target.rows[0].token_family;
+      if (family) {
+        return pool.query(
+          `UPDATE refresh_tokens
+              SET revoked = TRUE, revoked_at = NOW()
+            WHERE user_id = $1::uuid AND token_family = $2::uuid AND revoked = FALSE
+            RETURNING id, token_family`,
+          [userId, family]
+        );
+      }
+      return pool.query(
         `UPDATE refresh_tokens
             SET revoked = TRUE, revoked_at = NOW()
           WHERE id = $1 AND user_id = $2::uuid AND revoked = FALSE
           RETURNING id, token_family`,
         [sessionId, userId]
-      )
-    );
+      );
+    });
     if (!result.rows.length) {
       return res.status(404).json({ message: 'Active session not found.' });
     }

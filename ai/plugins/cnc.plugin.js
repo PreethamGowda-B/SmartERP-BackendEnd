@@ -541,7 +541,40 @@ class CncPlugin extends BasePlugin {
           }
         }
 
-        // 3. Match against verified knowledge base
+        // 3. Safety-first hazard check (smoke, burning smell, fire, uncontrolled motion, electrical hazard, interlock failure)
+        const hazardText = `${params.alarmCode || ""} ${params.alarmDescription || ""} ${params.symptoms || ""} ${params.operatingCondition || ""}`.toLowerCase();
+        const SAFETY_HAZARD_RE = /\b(smoke|burning\s*smell|fire|flame|sparks?|arcing|electric(?:al)?\s*shock|electrocution|uncontrolled\s*motion|unexpected\s*movement|runaway|crash|collision|interlock\s*(?:fail|bypass|broken))\b/i;
+        if (SAFETY_HAZARD_RE.test(hazardText)) {
+          return {
+            success: true,
+            isVerified: false,
+            safetyEscalation: true,
+            confidenceLevel: "CRITICAL_SAFETY",
+            notice: "IMMEDIATE SAFETY HAZARD DETECTED — Stop troubleshooting and isolate the machine immediately.",
+            recommendation: "Engage the Emergency Stop, follow your facility's Lockout/Tagout (LOTO) procedure, clear personnel from the hazard zone, and contact a qualified service technician or emergency services before restarting.",
+            data: {
+              alarmCode: params.alarmCode || "SAFETY-HAZARD",
+              controller: params.controllerType || "Unspecified Controller",
+              title: "Emergency Safety Escalation",
+              severity: "critical",
+              category: "Immediate Life & Equipment Safety",
+              description: "Reported symptoms indicate a potential immediate hazard (smoke, fire, electrical hazard, uncontrolled motion, mechanical crash, or safety interlock failure). Do NOT attempt to clear alarms, bypass interlocks, or restart the machine.",
+              safetyWarning: "STOP IMMEDIATELY: Engage Emergency Stop, de-energize and apply Lockout/Tagout (LOTO) if safe to do so, keep clear of moving axes/spindle, and escalate to a certified technician.",
+              diagnosticSteps: [
+                "Press the Emergency Stop (E-Stop) button immediately if safe to approach.",
+                "Evacuate personnel if smoke, burning smell, fire, or arcing is present and follow facility emergency response.",
+                "Do NOT open electrical cabinets or perform live electrical testing unless you are qualified under LOTO.",
+                "Do NOT bypass safety interlocks, guards, or E-Stop circuits.",
+                "Document exact alarm text and notify a certified CNC service technician."
+              ],
+              verifiedCitations: [
+                "[Policy] SmartERP Industrial Safety Escalation Protocol"
+              ]
+            }
+          };
+        }
+
+        // 4. Match against verified knowledge base (NEVER guess controller for ambiguous shared codes like 401)
         let matchKey = null;
         if (controller.includes("haas") && VERIFIED_CNC_KNOWLEDGE[`HAAS_${rawCode}`]) {
           matchKey = `HAAS_${rawCode}`;
@@ -552,12 +585,38 @@ class CncPlugin extends BasePlugin {
         } else if (controller.includes("mitsubishi") && VERIFIED_CNC_KNOWLEDGE[`MITSUBISHI_${rawCode}`]) {
           matchKey = `MITSUBISHI_${rawCode}`;
         } else {
-          // Look across all known keys
-          for (const key of Object.keys(VERIFIED_CNC_KNOWLEDGE)) {
-            if (key.endsWith(`_${rawCode}`)) {
-              matchKey = key;
-              break;
-            }
+          const allMatches = Object.keys(VERIFIED_CNC_KNOWLEDGE).filter((key) => key.endsWith(`_${rawCode}`));
+          if (allMatches.length > 1) {
+            const controllers = allMatches.map((key) => VERIFIED_CNC_KNOWLEDGE[key].controller);
+            return {
+              success: true,
+              isVerified: false,
+              needsClarification: true,
+              confidenceLevel: "UNKNOWN",
+              notice: `Alarm ${params.alarmCode} exists on multiple CNC controllers with different meanings. Please confirm the manufacturer and controller before proceeding.`,
+              recommendation: `Which controller is installed on your machine? Matching documented controllers: ${controllers.join(" | ")}. Please share the machine manufacturer, model, and controller family/version.`,
+              data: {
+                alarmCode: params.alarmCode,
+                controller: "Unspecified (multiple matches)",
+                title: `Controller Confirmation Required for Alarm ${params.alarmCode}`,
+                severity: "UNKNOWN",
+                category: "Controller Identification",
+                description: `Alarm ${params.alarmCode} has distinct documented meanings depending on the CNC manufacturer and controller. Do not proceed with repairs until the exact controller is confirmed.`,
+                matchingControllers: controllers,
+                safetyWarning: "Never assume an alarm meaning across different CNC controllers. Confirm the exact manufacturer, model, and controller screen text first.",
+                diagnosticSteps: [
+                  "Check the machine nameplate and CNC operator panel for the manufacturer, model, and controller family (e.g., Haas NGC vs. FANUC 0i-MF).",
+                  "Record the complete alarm message text displayed on the screen.",
+                  "Re-run the diagnosis with the confirmed controller name or upload a clear photo of the alarm screen."
+                ],
+                verifiedCitations: [
+                  "[Policy] SmartERP Multi-Controller CNC Disambiguation Policy"
+                ]
+              }
+            };
+          }
+          if (allMatches.length === 1) {
+            matchKey = allMatches[0];
           }
         }
 

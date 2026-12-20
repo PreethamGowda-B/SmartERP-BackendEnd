@@ -15,7 +15,7 @@ class JobsPlugin extends BasePlugin {
       parameters: {
         type: "object",
         properties: {
-          status: { type: "string", description: "Filter by job status: 'completed', 'in_progress', 'pending', 'open'" },
+          status: { type: "string", description: "Filter by job status: 'accepted', 'active', 'completed', 'in_progress', 'pending', 'open'" },
           limit: { type: "number", description: "Max records to return (default 20)" },
         },
       },
@@ -32,6 +32,56 @@ class JobsPlugin extends BasePlugin {
           companyId: context.user.companyId,
           status: params.status,
           limit: params.limit,
+        });
+      },
+    };
+
+    // Tool: search_jobs
+    this.tools["search_jobs"] = {
+      name: "search_jobs",
+      description: "Searches authorized jobs by title, description, ID prefix, or status (including 'accepted' and 'active'). Always use this when the user asks about a specific job or accepted jobs.",
+      allowedRoles: ["owner", "hr", "admin", "employee"],
+      isDestructive: false,
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Job title, keyword, or ID prefix to search for" },
+          status: { type: "string", description: "Optional status filter: 'accepted', 'active', 'pending', 'in_progress', 'completed'" },
+          limit: { type: "number", description: "Max matching records to return (default 10)" },
+        },
+      },
+      execute: async (params, context) => {
+        return await AIDataService.searchJobs({
+          companyId: context.user.companyId,
+          userId: context.user.id,
+          role: context.user.role,
+          query: params.query,
+          status: params.status,
+          limit: params.limit,
+        });
+      },
+    };
+
+    // Tool: get_job_details
+    this.tools["get_job_details"] = {
+      name: "get_job_details",
+      description: "Retrieves full details for a specific job (description, assigner, due date, location, status, progress, accepted/started/completed timestamps) by jobId or title.",
+      allowedRoles: ["owner", "hr", "admin", "employee"],
+      isDestructive: false,
+      parameters: {
+        type: "object",
+        properties: {
+          jobId: { type: "string", description: "Exact job UUID or ID" },
+          title: { type: "string", description: "Job title or partial title" },
+        },
+      },
+      execute: async (params, context) => {
+        return await AIDataService.getJobDetails({
+          companyId: context.user.companyId,
+          userId: context.user.id,
+          role: context.user.role,
+          jobId: params.jobId,
+          title: params.title,
         });
       },
     };

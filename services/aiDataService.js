@@ -36,16 +36,32 @@ class AIDataService {
     const safeLimit = Math.max(1, Math.min(50, Number.parseInt(limit, 10) || 10));
     const values = [String(userId), String(companyId)];
     let statusClause = "";
-    if (status) {
-      values.push(String(status).trim());
-      statusClause = ` AND LOWER(COALESCE(j.status, 'open')) = LOWER($${values.length})`;
+    const normalizedStatus = String(status || "").trim().toLowerCase();
+    if (normalizedStatus) {
+      if (normalizedStatus === "accepted") {
+        statusClause = ` AND (j.accepted_at IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`;
+      } else if (normalizedStatus === "active") {
+        statusClause = ` AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`;
+      } else if (normalizedStatus === "pending") {
+        statusClause = ` AND LOWER(COALESCE(j.status, 'open')) IN ('pending', 'open', 'assigned')`;
+      } else {
+        values.push(normalizedStatus);
+        statusClause = ` AND LOWER(COALESCE(j.status, 'open')) = LOWER($${values.length})`;
+      }
     }
     values.push(safeLimit);
 
     const result = await pool.query(
-      `SELECT j.id, j.title, j.status, j.priority, j.created_at,
+      `SELECT j.id, j.title, j.description, j.status, j.priority, j.created_at,
+              COALESCE(NULLIF(to_jsonb(j)->>'location', ''), NULLIF(to_jsonb(j)->>'site_address', '')) AS location,
+              to_jsonb(j)->>'due_date' AS due_date,
+              to_jsonb(j)->>'estimated_hours' AS estimated_hours,
+              to_jsonb(j)->>'progress' AS progress,
+              to_jsonb(j)->>'accepted_at' AS accepted_at,
+              creator.name AS created_by_name,
               COUNT(*) OVER()::int AS total_count
          FROM jobs j
+         LEFT JOIN users creator ON creator.id::text = (to_jsonb(j)->>'created_by')
         WHERE j.company_id::text = $2
           AND (j.assigned_employee_id::text = $1 OR j.assigned_to::text = $1)${statusClause}
         ORDER BY j.created_at DESC
@@ -56,6 +72,124 @@ class AIDataService {
     return {
       totalCount: Number(rows[0]?.total_count) || 0,
       jobs: rows.map(({ total_count, ...job }) => job),
+    };
+  }
+
+  /** Searches jobs by title, description, or ID prefix with strict tenant and role scoping. */
+  static async searchJobs({ companyId, userId, role, query = "", status = "", limit = 10 }) {
+    if (!companyId) throw new Error("Company ID is required.");
+    const safeLimit = Math.max(1, Math.min(25, Number.parseInt(limit, 10) || 10));
+    const normalizedRole = String(role || "").toLowerCase();
+    const values = [String(companyId)];
+    const conditions = [`j.company_id::text = $1`];
+
+    if (normalizedRole === "employee") {
+      if (!userId) throw new Error("User ID is required for employee job search.");
+      values.push(String(userId));
+      conditions.push(`(j.assigned_employee_id::text = $${values.length} OR j.assigned_to::text = $${values.length})`);
+    }
+
+    const q = String(query || "").trim();
+    if (q) {
+      values.push(`%${q}%`);
+      conditions.push(`(j.title ILIKE $${values.length} OR COALESCE(j.description, '') ILIKE $${values.length} OR j.id::text ILIKE $${values.length})`);
+    }
+
+    const normalizedStatus = String(status || "").trim().toLowerCase();
+    if (normalizedStatus === "accepted") {
+      conditions.push(`(j.accepted_at IS NOT NULL OR LOWER(COALESCE(j.status, 'open')) IN ('accepted', 'in_progress', 'active')) AND LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`);
+    } else if (normalizedStatus === "active") {
+      conditions.push(`LOWER(COALESCE(j.status, 'open')) NOT IN ('completed', 'closed', 'cancelled')`);
+    } else if (normalizedStatus === "pending") {
+      conditions.push(`LOWER(COALESCE(j.status, 'open')) IN ('pending', 'open', 'assigned')`);
+    } else if (normalizedStatus) {
+      values.push(normalizedStatus);
+      conditions.push(`LOWER(COALESCE(j.status, 'open')) = LOWER($${values.length})`);
+    }
+
+    values.push(safeLimit);
+    const result = await pool.query(
+      `SELECT j.id, j.title, j.description, j.status, j.priority, j.created_at,
+              COALESCE(NULLIF(to_jsonb(j)->>'location', ''), NULLIF(to_jsonb(j)->>'site_address', '')) AS location,
+              to_jsonb(j)->>'due_date' AS due_date,
+              to_jsonb(j)->>'estimated_hours' AS estimated_hours,
+              to_jsonb(j)->>'progress' AS progress,
+              to_jsonb(j)->>'accepted_at' AS accepted_at,
+              creator.name AS created_by_name,
+              assignee.name AS assigned_employee_name,
+              COUNT(*) OVER()::int AS total_count
+         FROM jobs j
+         LEFT JOIN users creator ON creator.id::text = (to_jsonb(j)->>'created_by')
+         LEFT JOIN users assignee ON assignee.id::text = COALESCE(j.assigned_employee_id::text, j.assigned_to::text)
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY j.created_at DESC
+        LIMIT $${values.length}`,
+      values
+    );
+    const rows = result.rows || [];
+    return {
+      totalCount: Number(rows[0]?.total_count) || 0,
+      jobs: rows.map(({ total_count, ...job }) => job),
+    };
+  }
+
+  /** Fetches full details for a single job by ID or exact/partial title with strict tenant & RBAC scoping. */
+  static async getJobDetails({ companyId, userId, role, jobId = null, title = null }) {
+    if (!companyId) throw new Error("Company ID is required.");
+    const normalizedRole = String(role || "").toLowerCase();
+    const values = [String(companyId)];
+    const conditions = [`j.company_id::text = $1`];
+
+    if (normalizedRole === "employee") {
+      if (!userId) throw new Error("User ID is required for employee job access.");
+      values.push(String(userId));
+      conditions.push(`(j.assigned_employee_id::text = $${values.length} OR j.assigned_to::text = $${values.length})`);
+    }
+
+    if (jobId) {
+      values.push(String(jobId).trim());
+      conditions.push(`j.id::text = $${values.length}`);
+    } else if (title) {
+      values.push(`%${String(title).trim()}%`);
+      conditions.push(`j.title ILIKE $${values.length}`);
+    } else {
+      throw new Error("A jobId or title is required to fetch job details.");
+    }
+
+    const result = await pool.query(
+      `SELECT j.id, j.title, j.description, j.status, j.priority, j.created_at,
+              COALESCE(NULLIF(to_jsonb(j)->>'location', ''), NULLIF(to_jsonb(j)->>'site_address', '')) AS location,
+              to_jsonb(j)->>'due_date' AS due_date,
+              to_jsonb(j)->>'estimated_hours' AS estimated_hours,
+              to_jsonb(j)->>'spent_hours' AS spent_hours,
+              to_jsonb(j)->>'progress' AS progress,
+              to_jsonb(j)->>'accepted_at' AS accepted_at,
+              to_jsonb(j)->>'started_at' AS started_at,
+              to_jsonb(j)->>'completed_at' AS completed_at,
+              to_jsonb(j)->>'notes' AS notes,
+              to_jsonb(j)->>'customer_name' AS customer_name,
+              to_jsonb(j)->>'job_type' AS job_type,
+              creator.name AS created_by_name,
+              creator.email AS created_by_email,
+              assignee.name AS assigned_employee_name
+         FROM jobs j
+         LEFT JOIN users creator ON creator.id::text = (to_jsonb(j)->>'created_by')
+         LEFT JOIN users assignee ON assignee.id::text = COALESCE(j.assigned_employee_id::text, j.assigned_to::text)
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY j.created_at DESC
+        LIMIT 5`,
+      values
+    );
+
+    const rows = result.rows || [];
+    if (rows.length === 0) {
+      return { found: false, job: null, matches: [] };
+    }
+    return {
+      found: true,
+      ambiguous: rows.length > 1 && !jobId,
+      job: rows[0],
+      matches: rows.map((r) => ({ id: r.id, title: r.title, status: r.status })),
     };
   }
 

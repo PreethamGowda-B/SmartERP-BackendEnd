@@ -38,4 +38,34 @@ function resolveAiModelScopes({ planTier, requestedScopes = [], autoMode = true,
   };
 }
 
-module.exports = { USER_MODEL_SCOPES, MODEL_SCOPES_BY_TIER, getAvailableAiModelScopes, resolveAiModelScopes };
+const AI_PRODUCT_TIERS = Object.freeze({
+  basic: Object.freeze({
+    key: 'basic',
+    label: 'Basic AI',
+    planTier: 'starter',
+    description: 'Everyday ERP queries, jobs, attendance, leave, and general SmartERP guidance.',
+    allowedScopes: MODEL_SCOPES_BY_TIER.starter,
+  }),
+  pro: Object.freeze({
+    key: 'pro',
+    label: 'Pro AI',
+    planTier: 'professional',
+    description: 'Multi-agent ERP analysis, CNC diagnostics, inventory, HR, and detailed reports.',
+    allowedScopes: MODEL_SCOPES_BY_TIER.professional,
+  }),
+  enterprise: Object.freeze({
+    key: 'enterprise',
+    label: 'Enterprise AI',
+    planTier: 'enterprise',
+    description: 'Full multi-agent orchestration, executive BI, finance, payroll, GST, and deep context.',
+    allowedScopes: MODEL_SCOPES_BY_TIER.enterprise,
+  }),
+});
+
+module.exports = {
+  USER_MODEL_SCOPES,
+  MODEL_SCOPES_BY_TIER,
+  AI_PRODUCT_TIERS,
+  getAvailableAiModelScopes,
+  resolveAiModelScopes,
+};

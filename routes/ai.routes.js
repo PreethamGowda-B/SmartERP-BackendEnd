@@ -396,10 +396,10 @@ router.post(
       if (GREETING_REGEX.test(cleanMessage.trim())) {
         const userName = req.user?.name || "there";
         return res.json({
-          text: `Hello ${userName}! 👋 I'm **SmartERP Intelligence**, your enterprise AI assistant. How can I assist you today with your jobs, attendance, payroll, inventory, or financial reports?`,
+          text: `Hello ${userName}! 👋 I'm **SmartERP AI**, your enterprise AI assistant. How can I assist you today with your jobs, attendance, payroll, inventory, or financial reports?`,
           widget: null,
           confidenceScore: 1.0,
-          sources: ["SmartERP Intelligence"],
+          sources: ["SmartERP AI"],
           suggestedFollowUps: [
             "How many jobs are completed?",
             "Check today's attendance summary",
@@ -579,7 +579,11 @@ router.post(
         // Multi-agent: run the selected scopes concurrently, then combine responses.
         const scopeResults = await Promise.all(resolvedScopes.map(async (scope) => {
           try {
-            const systemPrompt = systemPromptWithDocuments(ContextEngine.generateSystemPrompt(context, scope));
+            const entityMemory = ContextEngine.extractConversationEntityContext(history);
+            const memoryBlock = entityMemory
+              ? `\n\n==========================================================\nACTIVE CONVERSATION MEMORY (ADVISORY)\n==========================================================\n${Object.entries(entityMemory).map(([k, v]) => `- ${k}: ${v}`).join('\n')}\nUse these previously referenced entities to resolve follow-up questions like "it", "that job", "who assigned it", or "when is it due".`
+              : '';
+            const systemPrompt = systemPromptWithDocuments(ContextEngine.generateSystemPrompt(context, scope)) + memoryBlock;
             const result = await ReActEngine.run({
               userPrompt: cleanMessage,
               history,
@@ -806,13 +810,13 @@ router.post(
       const GREETING_REGEX = /^(hi+|hello+|hey+|hallo|greetings|good\s*(morning|afternoon|evening|day)|who\s*are\s*you|what\s*can\s*you\s*do|help|howdy|sup)[\s!.?]*$/i;
       if (GREETING_REGEX.test(cleanMessage.trim())) {
         const userName = req.user?.name || "there";
-        const text = `Hello ${userName}! 👋 I'm **SmartERP Intelligence**, your enterprise AI assistant. How can I assist you today with your jobs, attendance, payroll, inventory, or financial reports?`;
+        const text = `Hello ${userName}! 👋 I'm **SmartERP AI**, your enterprise AI assistant. How can I assist you today with your jobs, attendance, payroll, inventory, or financial reports?`;
         writeSse('token', { delta: text });
         writeSse('done', {
           text,
           widget: null,
           confidenceScore: 1.0,
-          sources: ["SmartERP Intelligence"],
+          sources: ["SmartERP AI"],
           suggestedFollowUps: [
             "How many jobs are completed?",
             "Check today's attendance summary",

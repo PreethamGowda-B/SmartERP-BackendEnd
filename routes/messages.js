@@ -1166,12 +1166,16 @@ router.post(
       // 1. Attempt upload to Cloudinary if credentials are configured
       if (hasCloudinaryConfig) {
         try {
+          const isDocument = !isImage && !isAudio;
+          const rawExt = isDocument
+            ? (cleanMime === 'application/pdf' ? '.pdf' : (require('path').extname(originalname || '').toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 10) || ''))
+            : '';
           const uploadResult = await withOutboundOperation('cloudinary', 'message_attachment_upload', () => new Promise((resolve, reject) => {
             const stream = cloudinary.uploader.upload_stream(
               {
                 folder,
-                resource_type: isImage ? 'image' : isAudio ? 'video' : 'auto',
-                public_id: `msg_${crypto.randomUUID()}`,
+                resource_type: isImage ? 'image' : isAudio ? 'video' : 'raw',
+                public_id: `msg_${crypto.randomUUID()}${rawExt}`,
                 ...(isImage && { transformation: [{ width: 1200, crop: 'limit' }] })
               },
               (error, result) => {

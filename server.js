@@ -152,7 +152,9 @@ const corsOptions = {
     ].filter(Boolean).map(o => o.toLowerCase().trim());
 
     // Only allow specific authorized origins or exact SmartERP vercel deployments
-    const isAllowedVercelPreview = /^https:\/\/smart-erp-front-end(-[a-z0-9-]+)?\.vercel\.app$/.test(cleanOrigin);
+    const isAllowedVercelPreview =
+      /^https:\/\/smart-erp-front-end(-[a-z0-9-]+)?\.vercel\.app$/.test(cleanOrigin) ||
+      /^https:\/\/smart-erp-front-[a-z0-9]+-preethamgowda-b\.vercel\.app$/.test(cleanOrigin);
 
     if (
       allowedOrigins.includes(cleanOrigin) ||

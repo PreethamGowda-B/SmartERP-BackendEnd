@@ -4,10 +4,14 @@ const { pool } = require('../db');
  * Generate unique company ID in format: SMR1001, SMR1002, SMR1003, etc.
  * Auto-increments from the last generated ID
  */
-async function generateCompanyId() {
+async function generateCompanyId(dbClient = null) {
+    const queryRunner = dbClient || pool;
     try {
+        if (dbClient) {
+            await dbClient.query("SELECT pg_advisory_xact_lock(hashtext('company_id_seq'))");
+        }
         // Get the highest existing company_id number
-        const result = await pool.query(`
+        const result = await queryRunner.query(`
       SELECT company_id 
       FROM companies 
       WHERE company_id ~ '^SMR[0-9]+$'

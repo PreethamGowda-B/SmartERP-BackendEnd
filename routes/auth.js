@@ -214,65 +214,98 @@ passport.use(
             user.google_id = googleId;
           }
 
-          // Safeguard: If existing user has role='owner' but no company_id, auto-create company
+          // Safeguard: If existing user has role='owner' but no company_id, auto-create company atomically
           if (user.role === 'owner' && !user.company_id) {
             const { generateCompanyId } = require('../utils/companyIdGenerator');
-            companyCode = await generateCompanyId();
-            const companyName = `${name || user.name || 'Owner'}'s Company`;
+            const ownerClient = await pool.connect();
+            try {
+              await ownerClient.query('BEGIN');
+              companyCode = await generateCompanyId(ownerClient);
+              const companyName = `${name || user.name || 'Owner'}'s Company`;
 
-            const companyResult = await pool.query(
-              `INSERT INTO companies (company_id, company_name, plan_id, subscription_status,
-                                      is_on_trial, trial_started_at, trial_ends_at,
-                                      subscription_expires_at, is_first_login, created_at)
-                VALUES ($1, $2, 1, 'active', FALSE, NULL, NULL,
-                        NULL, TRUE, NOW())
-               RETURNING id, company_id`,
-              [companyCode, companyName]
-            );
-            companyId = companyResult.rows[0].id;
+              const companyResult = await ownerClient.query(
+                `INSERT INTO companies (company_id, company_name, plan_id, subscription_status,
+                                        is_on_trial, trial_started_at, trial_ends_at,
+                                        subscription_expires_at, is_first_login, created_at)
+                  VALUES ($1, $2, 1, 'active', FALSE, NULL, NULL,
+                          NULL, TRUE, NOW())
+                 RETURNING id, company_id`,
+                [companyCode, companyName]
+              );
+              companyId = companyResult.rows[0].id;
 
-            await pool.query(
-              'UPDATE users SET company_id = $1, company_code = $2 WHERE id = $3',
-              [companyId, companyCode, user.id]
-            );
-            await pool.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
+              await ownerClient.query(
+                `INSERT INTO subscriptions (company_id, plan_id, start_date, status) VALUES ($1, 1, NOW(), 'active')`,
+                [companyId]
+              );
+              await ownerClient.query(
+                `INSERT INTO subscription_events (company_id, event_type, old_plan_id, new_plan_id, metadata, created_at)
+                 VALUES ($1, 'company_created_pending_trial_payment', NULL, 1, $2, NOW())`,
+                [companyId, JSON.stringify({ source: 'google_oauth_backfill' })]
+              );
+              await ownerClient.query(
+                'UPDATE users SET company_id = $1, company_code = $2 WHERE id = $3',
+                [companyId, companyCode, user.id]
+              );
+              await ownerClient.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
+              await ownerClient.query('COMMIT');
 
-            user.company_id = companyId;
-            user.company_code = companyCode;
+              user.company_id = companyId;
+              user.company_code = companyCode;
+            } catch (ownerErr) {
+              await ownerClient.query('ROLLBACK').catch(() => {});
+              throw ownerErr;
+            } finally {
+              ownerClient.release();
+            }
           }
         } else {
           // New staff user — role is strictly 'owner' or 'employee'
           if (role === 'owner') {
             const { generateCompanyId } = require('../utils/companyIdGenerator');
-            companyCode = await generateCompanyId();
-            const companyName = `${name}'s Company`;
+            const ownerClient = await pool.connect();
+            try {
+              await ownerClient.query('BEGIN');
+              companyCode = await generateCompanyId(ownerClient);
+              const companyName = `${name}'s Company`;
 
-            const companyResult = await pool.query(
-              `INSERT INTO companies (company_id, company_name, plan_id, subscription_status,
-                                      is_on_trial, trial_started_at, trial_ends_at,
-                                      subscription_expires_at, is_first_login, created_at)
-                VALUES ($1, $2, 1, 'active', FALSE, NULL, NULL,
-                        NULL, TRUE, NOW())
-               RETURNING id, company_id`,
-              [companyCode, companyName]
-            );
-            companyId = companyResult.rows[0].id;
+              const companyResult = await ownerClient.query(
+                `INSERT INTO companies (company_id, company_name, plan_id, subscription_status,
+                                        is_on_trial, trial_started_at, trial_ends_at,
+                                        subscription_expires_at, is_first_login, created_at)
+                  VALUES ($1, $2, 1, 'active', FALSE, NULL, NULL,
+                          NULL, TRUE, NOW())
+                 RETURNING id, company_id`,
+                [companyCode, companyName]
+              );
+              companyId = companyResult.rows[0].id;
 
-            await pool.query(
-              `INSERT INTO subscription_events (company_id, event_type, old_plan_id, new_plan_id, metadata, created_at)
-               VALUES ($1, 'company_created_pending_trial_payment', NULL, 1, $2, NOW())`,
-              [companyId, JSON.stringify({ source: 'google_oauth' })]
-            ).catch(e => console.error('sub_event log error:', e.message));
+              await ownerClient.query(
+                `INSERT INTO subscriptions (company_id, plan_id, start_date, status) VALUES ($1, 1, NOW(), 'active')`,
+                [companyId]
+              );
 
-            console.log(`✅ Created Starter company ${companyCode} for Google owner`);
+              await ownerClient.query(
+                `INSERT INTO subscription_events (company_id, event_type, old_plan_id, new_plan_id, metadata, created_at)
+                 VALUES ($1, 'company_created_pending_trial_payment', NULL, 1, $2, NOW())`,
+                [companyId, JSON.stringify({ source: 'google_oauth' })]
+              );
 
-            const insertResult = await pool.query(
-              `INSERT INTO users (name, email, google_id, role, company_id, company_code, created_at)
-               VALUES ($1, $2, $3, 'owner', $4, $5, NOW()) RETURNING *`,
-              [name, email, googleId, companyId, companyCode]
-            );
-            user = insertResult.rows[0];
-            await pool.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
+              const insertResult = await ownerClient.query(
+                `INSERT INTO users (name, email, google_id, role, company_id, company_code, created_at)
+                 VALUES ($1, $2, $3, 'owner', $4, $5, NOW()) RETURNING *`,
+                [name, email, googleId, companyId, companyCode]
+              );
+              user = insertResult.rows[0];
+              await ownerClient.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
+              await ownerClient.query('COMMIT');
+              console.log(`✅ Created Starter company ${companyCode} for Google owner`);
+            } catch (ownerErr) {
+              await ownerClient.query('ROLLBACK').catch(() => {});
+              throw ownerErr;
+            } finally {
+              ownerClient.release();
+            }
           } else if (role === 'employee') {
             if (!company_code) {
               // First-time Google employee without an invite code: create unlinked employee
@@ -290,6 +323,11 @@ passport.use(
               if (!validation.valid) {
                 const err = new Error('Invalid company code');
                 err.code = 'INVALID_COMPANY_CODE';
+                return done(err, null);
+              }
+              if (validation.company.status === 'suspended') {
+                const err = new Error('Company account is currently suspended');
+                err.code = 'account_suspended';
                 return done(err, null);
               }
 
@@ -322,6 +360,16 @@ passport.use(
                   [name, email, googleId, companyId, companyCode]
                 );
                 user = insertResult.rows[0];
+                await seatClient.query(
+                  `INSERT INTO employee_profiles (user_id, company_id, name, email, created_at, updated_at)
+                   VALUES ($1::uuid, $2, $3, $4, NOW(), NOW())
+                   ON CONFLICT (user_id) DO UPDATE SET
+                     company_id = EXCLUDED.company_id,
+                     name = COALESCE(EXCLUDED.name, employee_profiles.name),
+                     email = COALESCE(EXCLUDED.email, employee_profiles.email),
+                     updated_at = NOW()`,
+                  [user.id, companyId, name, email]
+                );
                 await seatClient.query('COMMIT');
               } catch (seatError) {
                 await seatClient.query('ROLLBACK').catch(() => {});
@@ -487,7 +535,8 @@ router.get('/google/callback', (req, res, next) => {
       const oauthPayload = JSON.stringify({
         accessToken: staffAccess, refreshToken: staffRefresh,
         user: { id: user.id, name: user.name, email: user.email, role: user.role,
-                company_id: user.company_id, companyId: user.company_id },
+                company_id: user.company_id, companyId: user.company_id,
+                avatar_url: user.avatar_url || null },
       });
       const callbackFrontend = isSuperAdmin
         ? (process.env.SUPERADMIN_FRONTEND_ORIGIN || 'https://superadmin.prozync.in')
@@ -1104,7 +1153,7 @@ router.post("/signup", [
     // ─── OWNER FLOW ────────────────────────────────────────────────────────
     if (role.toLowerCase() === 'owner') {
       const { generateCompanyId } = require('../utils/companyIdGenerator');
-      companyCode = await generateCompanyId();
+      companyCode = await generateCompanyId(client);
       companyName = `${name}'s Company`;
 
       const companyResult = await client.query(
@@ -1140,6 +1189,10 @@ router.post("/signup", [
       if (!validation.valid) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Invalid company code" });
+      }
+      if (validation.company.status === 'suspended') {
+        await client.query("ROLLBACK");
+        return res.status(403).json({ message: "This company account is currently suspended. Please contact your employer." });
       }
 
       companyId = validation.company.id;
@@ -1179,9 +1232,23 @@ router.post("/signup", [
     );
     const user = userInsert.rows[0];
 
-    // 4. Update Company Owner if needed
+    // 4. Update Company Owner or create employee_profiles row
     if (role.toLowerCase() === 'owner') {
       await client.query('UPDATE companies SET owner_id = $1 WHERE id = $2', [user.id, companyId]);
+    } else if (role.toLowerCase() === 'employee') {
+      await client.query(
+        `INSERT INTO employee_profiles (user_id, company_id, name, email, phone, position, department, created_at, updated_at)
+         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           company_id = EXCLUDED.company_id,
+           name = COALESCE(EXCLUDED.name, employee_profiles.name),
+           email = COALESCE(EXCLUDED.email, employee_profiles.email),
+           phone = COALESCE(EXCLUDED.phone, employee_profiles.phone),
+           position = COALESCE(EXCLUDED.position, employee_profiles.position),
+           department = COALESCE(EXCLUDED.department, employee_profiles.department),
+           updated_at = NOW()`,
+        [user.id, companyId, user.name, user.email, phone || null, position || null, department || null]
+      );
     }
 
     await client.query("COMMIT");
@@ -1524,7 +1591,7 @@ router.post("/login", async (req, res) => {
 
     res.json({
       ok: true,
-      user,
+      user: { ...user, avatar_url: user.avatar_url || null },
       accessToken,
       refreshToken,
       isSuperAdmin
@@ -1934,6 +2001,13 @@ router.post("/validate-company", async (req, res) => {
     const validation = await validateCompanyCode(company_code);
 
     if (validation.valid) {
+      if (validation.company.status === "suspended") {
+        return res.status(403).json({
+          valid: false,
+          suspended: true,
+          message: "This company account is currently suspended. Please contact your employer."
+        });
+      }
       return res.json({
         valid: true,
         company_name: validation.company.company_name,

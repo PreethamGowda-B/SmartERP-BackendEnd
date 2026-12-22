@@ -122,6 +122,7 @@ router.get('/contacts', async (req, res) => {
        FROM users
        WHERE company_id::text = $1
          AND id::text != $2
+         AND (is_deleted IS NULL OR is_deleted = FALSE)
        ORDER BY role, name`,
       [String(companyId), String(currentUserId)]
     );
@@ -165,7 +166,7 @@ router.post('/conversations/start', async (req, res) => {
 
     // Verify both users belong to the same company with indexed lookup
     const usersCheck = await pool.query(
-      `SELECT id, company_id FROM users WHERE id IN ($1::uuid, $2::uuid)`,
+      `SELECT id, company_id FROM users WHERE id IN ($1::uuid, $2::uuid) AND (is_deleted IS NULL OR is_deleted = FALSE)`,
       [String(currentUserId), String(other_user_id)]
     );
 
@@ -626,6 +627,7 @@ router.get('/conversations', async (req, res) => {
         LIMIT 1
       ) last_msg ON true
       WHERE c.company_id::text = $2
+        AND (other_u.is_deleted IS NULL OR other_u.is_deleted = FALSE)
       ORDER BY c.updated_at DESC NULLS LAST`,
       [String(currentUserId), String(companyId)]
     );

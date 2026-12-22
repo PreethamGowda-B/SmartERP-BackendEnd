@@ -24,7 +24,7 @@ router.get('/owner/metrics', authenticateToken, cacheMiddleware(60), async (req,
             pool.query(
                 `SELECT
                    (SELECT COUNT(*) FROM jobs WHERE status IN ('active', 'in_progress', 'open', 'accepted') AND company_id = $1) AS active_jobs,
-                   (SELECT COUNT(*) FROM users WHERE role = 'employee' AND company_id = $1) AS active_employees,
+                   (SELECT COUNT(*) FROM users WHERE role = 'employee' AND company_id = $1 AND (is_deleted IS NULL OR is_deleted = FALSE)) AS active_employees,
                    (SELECT COUNT(DISTINCT user_id) FROM attendance WHERE date = $2 AND company_id = $1 AND status IN ('present', 'half_day', 'late')) AS today_attendance`,
                 [companyId, today]
             ),

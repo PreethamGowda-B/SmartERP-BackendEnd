@@ -24,6 +24,10 @@ router.use(authenticateToken);
  *   - limit: maximum rows (default 100, max 500)
  */
 router.get('/', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!['owner', 'admin', 'hr', 'super_admin'].includes(req.user?.role)) {
+    return res.status(403).json({ success: false, error: 'Authorized staff access required.' });
+  }
   try {
     const companyId = req.user.companyId || req.user.company_id;
     if (!companyId) {
@@ -31,6 +35,7 @@ router.get('/', async (req, res) => {
     }
 
     const { q, limit = 100 } = req.query;
+    if (q !== undefined && (typeof q !== "string" || q.length > 100)) return res.status(400).json({ success: false, error: "Invalid customer search." });
     const maxLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
 
     let query = `
@@ -42,7 +47,7 @@ router.get('/', async (req, res) => {
     const params = [String(companyId)];
 
     if (q && String(q).trim()) {
-      params.push(`%${String(q).trim()}%`);
+      params.push('%' + q.trim().replace(/[\\%_]/g, '\\$&') + '%');
       query += ` AND (name ILIKE $${params.length} OR email ILIKE $${params.length} OR phone ILIKE $${params.length})`;
     }
 
@@ -58,7 +63,7 @@ router.get('/', async (req, res) => {
     });
   } catch (err) {
     console.error('GET /api/customers error:', err.message);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: "Customer data unavailable." });
   }
 });
 
@@ -111,8 +116,13 @@ router.get('/directory', async (req, res) => {
  * Retrieves a single customer by ID within the authenticated tenant.
  */
 router.get('/:id', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!['owner', 'admin', 'hr', 'super_admin'].includes(req.user?.role)) {
+    return res.status(403).json({ success: false, error: 'Authorized staff access required.' });
+  }
   try {
     const companyId = req.user.companyId || req.user.company_id;
+    if (!companyId) return res.status(401).json({ success: false, error: "Company context is required." });
     const { id } = req.params;
 
     const result = await pool.query(
@@ -132,7 +142,7 @@ router.get('/:id', async (req, res) => {
     return res.json({ success: true, customer: result.rows[0] });
   } catch (err) {
     console.error('GET /api/customers/:id error:', err.message);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: "Customer data unavailable." });
   }
 });
 
@@ -141,34 +151,43 @@ router.get('/:id', async (req, res) => {
  * Creates a new customer record under the authenticated tenant company.
  */
 router.post('/', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!['owner', 'admin'].includes(req.user?.role)) {
+    return res.status(403).json({ success: false, error: 'Only company owners or administrators may create customers.' });
+  }
+  const companyId = req.user?.companyId || req.user?.company_id;
+  if (!companyId) return res.status(401).json({ success: false, error: 'Company context is required.' });
+
+  const { name, email, phone } = req.body || {};
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 255 ||
+      (email !== undefined && email !== null && typeof email !== 'string') ||
+      (phone !== undefined && phone !== null && typeof phone !== 'string')) {
+    return res.status(400).json({ success: false, error: 'Enter a valid customer name and contact information.' });
+  }
+  const cleanedEmail = String(email || '').trim().toLowerCase();
+  const cleanedPhone = String(phone || '').trim();
+  if (cleanedEmail && (cleanedEmail.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail) || cleanedEmail.endsWith('@direct.local'))) {
+    return res.status(400).json({ success: false, error: 'Enter a valid email address, or leave it blank.' });
+  }
+  if (cleanedPhone && (!/^[+0-9() -]{7,35}$/.test(cleanedPhone) || cleanedPhone.replace(/\D/g, '').length < 7 || cleanedPhone.replace(/\D/g, '').length > 15)) {
+    return res.status(400).json({ success: false, error: 'Enter a valid phone number, or leave it blank.' });
+  }
+  // Existing customer schema requires a globally unique non-null email. Internal
+  // placeholders are not sign-in credentials or deliverable customer addresses.
+  const emailVal = cleanedEmail || 'client_' + require('node:crypto').randomUUID() + '@direct.local';
   try {
-    const companyId = req.user.companyId || req.user.company_id;
-    if (!companyId) {
-      return res.status(401).json({ success: false, error: 'Company context is required.' });
-    }
-
-    const { name, phone, email } = req.body;
-    if (!name || !name.trim()) {
-      return res.status(400).json({ success: false, error: 'Customer name is required.' });
-    }
-
-    const emailVal = email && email.trim() ? email.trim().toLowerCase() : `client_${Date.now()}@direct.local`;
-
     const result = await pool.query(
-      `INSERT INTO customers (company_id, name, email, phone)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, name, email, phone, company_id, created_at`,
-      [companyId, name.trim(), emailVal, phone ? phone.trim() : null]
+      'INSERT INTO customers (company_id,name,email,phone) VALUES ($1,$2,$3,$4) RETURNING id,name,email,phone,company_id,created_at',
+      [companyId, name.trim(), emailVal, cleanedPhone || null]
     );
-
-    logger.business("CUSTOMER_CREATED", { customerId: result.rows[0].id, companyId, name: result.rows[0].name });
-    return res.status(201).json({
-      success: true,
-      customer: result.rows[0],
-    });
+    const row = result.rows[0];
+    try { logger.business('CUSTOMER_CREATED', { customerId: row.id, companyId }); } catch (_) {}
+    return res.status(201).json({ success: true, customer: { ...row, email: cleanedEmail || null } });
   } catch (err) {
-    logger.error('POST /api/customers error', { error: err.message });
-    return res.status(500).json({ success: false, error: err.message });
+    // Do not disclose whether an address is registered to a different tenant.
+    if (err?.code === '23505') return res.status(409).json({ success: false, error: 'Customer could not be created with these details. Check your existing records or use another contact address.' });
+    console.error('Customer creation failed:', err?.code || 'QUERY_FAILED');
+    return res.status(500).json({ success: false, error: 'Customer creation unavailable.' });
   }
 });
 

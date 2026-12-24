@@ -140,13 +140,17 @@ const AI_AUDIT_COLUMN_TYPE_OPTIONS = {
   model: ['text', 'character varying'],
 };
 
+const SERVICE_QUOTATION_LIFECYCLE = {
+  id: '062_service_quotation_lifecycle',
+  file: '062_service_quotation_lifecycle.sql',
+};
 const FORWARD_MIGRATIONS = [
   PRODUCTION_DISPATCH, PRODUCTION_DISPATCH_PRIVILEGES, PRODUCTION_PACKING_WORKFLOW,
   CUSTOMER_MANUFACTURING_REQUESTS, SUBSCRIPTION_CATALOG_AND_STORAGE,
   TIERED_SUPPORT_ENTITLEMENTS, INVOICE_PAYMENT_IDEMPOTENCY, SUPERADMIN_ANNOUNCEMENTS_SETTINGS,
   STAFF_PASSWORD_RESET_OTP_SCOPE, SECURITY_INFRASTRUCTURE_HARDENING_AND_RLS,
   AI_RAG_PERSISTENT_CONVERSATIONS,
-  AI_AUDIT_TELEMETRY_SCHEMA,
+  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE,
 ];
 
 // Subscription migrations 037/038/039 and the newer 041/042/043 changes require
@@ -163,6 +167,7 @@ const CONTROLLED_MIGRATION_IDS = new Set([
   SECURITY_INFRASTRUCTURE_HARDENING_AND_RLS.id,
   AI_RAG_PERSISTENT_CONVERSATIONS.id,
   AI_AUDIT_TELEMETRY_SCHEMA.id,
+  SERVICE_QUOTATION_LIFECYCLE.id,
 ]);
 const STARTUP_MIGRATIONS = FORWARD_MIGRATIONS.filter(
   migration => !CONTROLLED_MIGRATION_IDS.has(migration.id)
@@ -484,7 +489,24 @@ async function assertInvoicePaymentIdempotencySchema(client) {
 }
 
 async function verifyMigration(client, migrationId) {
-  if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_RAG_PERSISTENT_CONVERSATIONS.id, AI_AUDIT_TELEMETRY_SCHEMA.id].includes(migrationId)) {
+  if (migrationId === SERVICE_QUOTATION_LIFECYCLE.id) {
+    const result = await client.query(
+      "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='service_quotations' AND column_name IN ('version_number','revision_history','sent_at','converted_at','client_request_id','create_fingerprint')"
+    );
+    const rows = Object.fromEntries(result.rows.map(row => [row.column_name, row]));
+    if (rows.version_number?.data_type !== 'integer' || rows.version_number?.is_nullable !== 'NO' ||
+        rows.revision_history?.data_type !== 'jsonb' || rows.revision_history?.is_nullable !== 'NO' ||
+        rows.sent_at?.data_type !== 'timestamp with time zone' || rows.converted_at?.data_type !== 'timestamp with time zone' || rows.client_request_id?.data_type !== 'text' || rows.create_fingerprint?.data_type !== 'text') {
+      throw new Error('Service quotation lifecycle migration verification failed.');
+    }
+    const index = await client.query("SELECT i.indisunique AS is_unique, i.indpred IS NOT NULL AS is_partial, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i WHERE i.indexrelid=to_regclass('public.idx_service_quotations_company_create_request') AND i.indrelid=to_regclass('public.service_quotations')");
+    const verified = index.rows[0];
+    if (!verified?.is_unique || !verified?.is_partial || !verified.definition?.includes('(company_id, client_request_id)')) {
+      throw new Error('Quotation creation idempotency index verification failed.');
+    }
+  }
+
+  if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_RAG_PERSISTENT_CONVERSATIONS.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id].includes(migrationId)) {
     await assertProductionDispatchSchema(client);
   }
   if (migrationId === PRODUCTION_DISPATCH_PRIVILEGES.id) {
@@ -786,7 +808,7 @@ async function applyForwardMigration(client, { migrationId, sql }) {
         if (preexistingFunction.rows[0]?.exists) names.push('production_reject_history_mutation()');
         throw new Error(`Untracked Production & Dispatch objects already exist (${names.join(', ')}); inspect and reconcile the migration ledger before proceeding.`);
       }
-    } else if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_AUDIT_TELEMETRY_SCHEMA.id].includes(migrationId)) {
+    } else if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id].includes(migrationId)) {
       await assertProductionDispatchSchema(client);
     }
 
@@ -821,7 +843,7 @@ module.exports = {
   SUPERADMIN_ANNOUNCEMENTS_SETTINGS,
   STAFF_PASSWORD_RESET_OTP_SCOPE,
   AI_RAG_PERSISTENT_CONVERSATIONS,
-  AI_AUDIT_TELEMETRY_SCHEMA,
+  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE,
   AI_AUDIT_TELEMETRY_COLUMNS,
   AI_AUDIT_LEGACY_COLUMNS,
   AI_AUDIT_REQUIRED_COLUMNS,

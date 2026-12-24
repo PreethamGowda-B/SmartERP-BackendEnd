@@ -1,7 +1,7 @@
 'use strict';
 
 // Tenant financial summaries and invoice records are restricted to company
-// owners and administrators. Super-admin support must use a separate,
+// owners, administrators and HR (the existing read policy). Super-admin support must use a separate,
 // explicitly audited workflow rather than a tenant endpoint without context.
 function requireFinanceReadAccess(req, res, next) {
   const role = String(req.user?.role || '').toLowerCase();

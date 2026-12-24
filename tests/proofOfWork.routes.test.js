@@ -19,6 +19,9 @@ function loadRouter({ pool, notifications = [] }) {
     if (parent?.filename === routePath) {
       if (request === '../db') return { pool };
       if (request === '../middleware/authMiddleware') return { authenticateToken: (_req, _res, next) => next() };
+      if (request === '../middleware/customerAuthMiddleware') return { authenticateCustomer: (_req, _res, next) => next() };
+      if (request === '../middleware/cache') return { invalidateHttpCache() {} };
+      if (request === '../services/companyStorage') return { recordCompanyStorageUsage: async () => {} };
       if (request === '../middleware/attendanceGatekeeperMiddleware') return { requireClockIn: (_req, _res, next) => next() };
       if (request === '../utils/notificationHelpers') return {
         createNotification: async () => {},
@@ -70,10 +73,18 @@ function basePool({ company = companyId, insertRows = null, failProofRead = fals
     calls,
     async connect() {
       return {
-        query: async (sql) => {
+        query: async (sql, params = []) => {
           calls.push(sql);
-          if (sql.includes('INSERT INTO job_proof_of_work')) {
-            return { rows: insertRows === null ? [proof] : insertRows };
+          if (sql.includes('FROM jobs WHERE id::text')) {
+            if (String(params[1]) !== String(company)) return { rows: [] };
+            return { rows: [{ id: jobId, machine_id: null, title: 'Test job', company_id: companyId, assigned_to: 'employee-7', employee_status:'accepted', status:'in_progress', state:'in_progress', progress:20, completion_version:0 }] };
+          }
+          if (sql.includes('INSERT INTO job_proof_of_work')) return { rows: insertRows === null ? [proof] : insertRows };
+          if (sql.includes('WHERE id = $1 AND job_id')) return { rows: [proof] };
+          if (sql.includes('client_submission_id')) return { rows: insertRows?.length === 0 ? [proof] : [] };
+          if (sql.includes('FROM job_proof_of_work')) {
+            if (failProofRead) throw new Error('permission denied for job_proof_of_work');
+            return { rows: proofRows };
           }
           return { rows: [] };
         },

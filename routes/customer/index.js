@@ -18,7 +18,7 @@ router.use('/auth', require('./auth'));
 router.use('/', require('./sse'));
 
 // ── Protected routes — require valid customer JWT ─────────────────────────────
-router.use('/jobs', authenticateCustomer, require('./jobs'));
+router.use('/jobs', authenticateCustomer, require('./jobs'), require('../proofOfWork').customerRouter);
 router.use('/manufacturing-requests', authenticateCustomer, require('./manufacturingRequests'));
 router.use('/jobs/:id/messages', authenticateCustomer, require('./chat'));
 router.use('/jobs/:id/review', authenticateCustomer, require('./reviews'));

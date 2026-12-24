@@ -460,3 +460,22 @@ test('migration 039 is nullable and company-scoped, registered for controlled ch
   assert.equal(FORWARD_MIGRATIONS.some(({ id }) => id === '039_invoice_payment_idempotency'), true);
   assert.equal(STARTUP_MIGRATIONS.some(({ id }) => id === '039_invoice_payment_idempotency'), false);
 });
+test('INR 400 and 600 installments settle INR 1000 and replay does not change the ledger', async () => {
+  const originalConnect = pool.connect;
+  const invoice = { id: 'invoice-1', company_id: 'company-a', total_amount: '1000.00', amount_paid: '0.00', amount_due: '1000.00', job_id: null, status: 'issued' };
+  const persistedPayments = new Map();
+  const mock = installClient({ invoice, persistedPayments });
+  pool.connect = async () => mock.client;
+  try {
+    const first = { invoiceId:'invoice-1',companyId:'company-a',paymentMethod:'bank_transfer',amount:400,idempotencyKey:'phase3-installment-400' };
+    const second = { invoiceId:'invoice-1',companyId:'company-a',paymentMethod:'bank_transfer',amount:600,idempotencyKey:'phase3-installment-600' };
+    const partial = await invoiceService.recordPayment(first);
+    assert.equal(partial.amountPaid,400); assert.equal(partial.amountDue,600); assert.equal(partial.status,'partially_paid');
+    const paid = await invoiceService.recordPayment(second);
+    assert.equal(paid.amountPaid,1000); assert.equal(paid.amountDue,0); assert.equal(paid.status,'paid');
+    const again = await invoiceService.recordPayment(first);
+    assert.equal(again.amountPaid,400);assert.equal(persistedPayments.size,2);
+    const ledger = mock.calls.filter(({sql})=>sql.startsWith('INSERT INTO invoice_payments'));
+    assert.equal(ledger.length,2);
+  } finally { pool.connect=originalConnect; }
+});

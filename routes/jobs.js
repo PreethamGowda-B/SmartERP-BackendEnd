@@ -8,6 +8,7 @@ const { sendJobAssignedEmail, sendJobCompletedEmail } = require('../services/ema
 const { body, validationResult } = require('express-validator');
 const { logJobAudit } = require('../utils/auditLogger');
 const { validateStateTransition, JOB_STATES } = require('../utils/jobStateMachine');
+const { CloseoutError, lockJob, writeFieldProgress } = require('../services/jobCloseoutService');
 const { requireClockIn } = require('../middleware/attendanceGatekeeperMiddleware');
 
 // ── Customer Portal SSE: publish job events to Redis pub/sub ──────────────────
@@ -689,75 +690,30 @@ const handleJobAccept = async (req, res) => {
       });
     }
 
-    if (typeof progress !== 'number' || progress < 0 || progress > 100) {
+    if (!Number.isInteger(progress) || progress < 0 || progress > 100) {
       return res.status(400).json({ message: 'Progress must be between 0 and 100' });
     }
 
     try {
-      console.log(`🔍 Checking job access: JobID=${id}, UserID=${req.user.id}`);
+      const companyId = req.user.companyId || req.user.company_id;
+      if (!companyId) return res.status(401).json({ message: 'Company context is required.' });
+      const client = await pool.connect();
+      let curJob, outcome;
+      try {
+        await client.query('BEGIN');
+        const membership = await client.query('SELECT id FROM users WHERE id::text=$1 AND company_id::text=$2 AND LOWER(role::text)=$3 AND is_active=TRUE AND is_deleted IS NOT TRUE', [String(req.user.id || req.user.userId), String(companyId), String(req.user.role || '').toLowerCase()]);
+        if (!membership.rows.length) throw new CloseoutError(403, 'Current technician membership is required.', 'TECHNICIAN_REQUIRED');
+        curJob = await lockJob(client, companyId, id);
+        outcome = await writeFieldProgress(client, curJob, req.user, progress);
+        await client.query('COMMIT');
+      } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        throw err;
+      } finally { client.release(); }
 
-      const jobExists = await pool.query(
-        `SELECT id, assigned_to, accepted_by, employee_status, state, progress FROM jobs j
-       WHERE j.id = $1
-         AND (j.company_id::text = $2 OR j.company_id::text IN (SELECT c.id::text FROM companies c WHERE c.id::text = $2 OR c.company_id::text = $2))`,
-        [id, String(req.user.companyId)]
-      );
-      if (jobExists.rows.length === 0) {
-        return res.status(404).json({ message: 'Job not found' });
-      }
-
-      const curJob = jobExists.rows[0];
-      const isAcceptedTechnician =
-        (curJob.accepted_by && String(curJob.accepted_by) === String(req.user.id)) ||
-        (curJob.assigned_to && String(curJob.assigned_to) === String(req.user.id) && curJob.employee_status === 'accepted');
-
-      if (!isAcceptedTechnician) {
-        console.warn(`⛔ Access denied for Job ${id} by User ${req.user.id} (Not accepted technician)`);
-        return res.status(403).json({
-          message: 'Only the technician who accepted this job can update field progress.'
-        });
-      }
-
-      let status = 'in_progress';
-      let newState = 'in_progress';
-      let completed_at = null;
-
-      if (progress === 100) {
-        status = 'completed';
-        newState = 'completed';
-        completed_at = new Date();
-      }
-
-      const result = await pool.query(
-        `UPDATE jobs
-       SET progress            = $1,
-           status              = $2,
-           state               = $3,
-           completed_at        = $4,
-           completed_by        = CASE WHEN $1 = 100 THEN $5 ELSE completed_by END,
-           employee_status     = CASE WHEN $1 = 100 THEN 'completed' ELSE employee_status END,
-           current_worker_id   = $5,
-           approval_status     = CASE
-             WHEN $1 = 100 AND source = 'customer' AND approval_status = 'pending_approval'
-             THEN 'approved'
-             ELSE approval_status
-           END,
-           approved_at = CASE
-             WHEN $1 = 100 AND source = 'customer' AND approval_status = 'pending_approval'
-             THEN NOW()
-             ELSE approved_at
-           END
-       WHERE id = $6
-         AND company_id::text = $7
-       RETURNING *`,
-        [progress, status, newState, completed_at, req.user.id, id, String(req.user.companyId)]
-      );
-
-      if (result.rowCount === 0) {
-        return res.status(403).json({ message: 'Cannot update job — access denied or already completed' });
-      }
-
-      const updatedJob = result.rows[0];
+      const updatedJob = outcome.job;
+      const newState = updatedJob.state;
+      if (!outcome.changed) return res.json(updatedJob);
 
       // Respond immediately so user action completes in milliseconds
       res.json(updatedJob);
@@ -779,12 +735,12 @@ const handleJobAccept = async (req, res) => {
         ipAddress: req.ip,
       });
 
-      if (progress === 100) {
+      if (outcome.completedNow) {
         pool.query(
           `UPDATE employee_profiles
          SET active_job_count = GREATEST(0, COALESCE(active_job_count, 0) - 1)
-         WHERE user_id = $1`,
-          [req.user.id]
+         WHERE user_id = $1 AND company_id::text = $2`,
+          [req.user.id, String(companyId)]
         ).catch(e => console.error('active_job_count decrement error:', e.message));
 
         // Invoice issuance is an Owner action after job review; do not create
@@ -803,13 +759,13 @@ const handleJobAccept = async (req, res) => {
         console.error('Customer portal SSE publish error (progress):', cpErr.message);
       }
 
-      if (progress === 100) {
+      if (outcome.completedNow) {
         (async () => {
           try {
             const [userInfo, ownerResult] = await Promise.all([
-              pool.query('SELECT name, email FROM users WHERE id = $1', [req.user.id]),
+              pool.query('SELECT name, email FROM users WHERE id = $1 AND company_id::text = $2', [req.user.id, String(companyId)]),
               updatedJob.created_by
-                ? pool.query("SELECT u.email, u.name FROM users u WHERE u.id = $1", [updatedJob.created_by])
+                ? pool.query("SELECT u.email, u.name FROM users u WHERE u.id = $1 AND u.company_id::text = $2", [updatedJob.created_by, String(companyId)])
                 : { rows: [] }
             ]);
             const employeeName = userInfo.rows[0]?.name || req.user.name || 'Employee';
@@ -817,7 +773,7 @@ const handleJobAccept = async (req, res) => {
             await createNotificationForOwners({
               company_id: req.user.companyId,
               type: 'job_completed',
-              idempotency_key: `job_completed:${req.user.companyId || updatedJob.company_id}:${updatedJob.id}`,
+              idempotency_key: `job_completed:${req.user.companyId || updatedJob.company_id}:${updatedJob.id}:${updatedJob.completion_version}`,
               title: 'Job Completed',
               message: `${employeeName} completed the job: ${updatedJob.title}`,
               priority: 'medium',
@@ -830,7 +786,7 @@ const handleJobAccept = async (req, res) => {
                 companyId: req.user.companyId || updatedJob.company_id,
                 type: 'customer_job_completed',
                 title: 'Service completed',
-                message: 'Your service request is complete. You can leave a review and view your invoice here.',
+                message: 'The technician recorded service completion. You can review the service. An invoice will be available after company review and issuance.',
                 jobId: updatedJob.id,
                 url: `/customer/job/${updatedJob.id}`,
               });
@@ -852,7 +808,8 @@ const handleJobAccept = async (req, res) => {
     } catch (err) {
       console.error('jobs PROGRESS error', err);
       if (!res.headersSent) {
-        res.status(500).json({ message: 'Server error' });
+        if (err instanceof CloseoutError) return res.status(err.statusCode).json({ message: err.message, code: err.code });
+        return res.status(500).json({ message: 'Could not confirm field progress. Please retry.' });
       }
     }
   };
@@ -1470,96 +1427,67 @@ const handleJobAccept = async (req, res) => {
    * Supervisory override when assigned technician is unavailable
    */
   router.post('/:id/override', authenticateToken, async (req, res) => {
-    try {
-      if (req.user.role !== 'owner') {
-        return res.status(403).json({ message: 'Only company owners can execute emergency overrides.' });
-      }
-
-      const { id } = req.params;
-      const { action_type, reason, new_progress, new_employee_id } = req.body;
-
-      if (!reason || typeof reason !== 'string' || !reason.trim()) {
-        return res.status(400).json({ message: 'Compulsory override reason is required.' });
-      }
-
-      const companyId = req.user.companyId || req.user.company_id;
-
-      const curRes = await pool.query(
-        `SELECT * FROM jobs WHERE id = $1 AND company_id::text = $2`,
-        [id, String(companyId)]
-      );
-      if (curRes.rows.length === 0) {
-        return res.status(404).json({ message: 'Job not found' });
-      }
-      const curJob = curRes.rows[0];
-
-      let newStatus = curJob.status;
-      let newState = curJob.state;
-      let newProgress = curJob.progress;
-      let newAssignedTo = curJob.assigned_to;
-
-      if (action_type === 'force_complete') {
-        newStatus = 'completed';
-        newState = 'completed';
-        newProgress = 100;
-      } else if (action_type === 'return_to_assigned') {
-        newStatus = 'open';
-        newState = 'assigned';
-      } else if (action_type === 'cancel_job') {
-        newStatus = 'cancelled';
-        newState = 'cancelled';
-      } else if (action_type === 'reassign' && new_employee_id) {
-        newAssignedTo = new_employee_id;
-        newState = 'assigned';
-      } else if (action_type === 'override_progress' && typeof new_progress === 'number') {
-        newProgress = Math.min(100, Math.max(0, new_progress));
-        if (newProgress === 100) {
-          newStatus = 'completed';
-          newState = 'completed';
-        }
-      }
-
-      const result = await pool.query(
-        `UPDATE jobs
-       SET status               = $1,
-           state                = $2,
-           progress             = $3,
-           assigned_to          = $4,
-           assigned_employee_id = $4,
-           is_override          = TRUE,
-           override_reason      = $5,
-           override_by          = $6,
-           override_at          = NOW(),
-           completed_at         = CASE WHEN $1 = 'completed' THEN NOW() ELSE completed_at END,
-           completed_by         = CASE WHEN $1 = 'completed' THEN $6 ELSE completed_by END
-       WHERE id = $7 AND company_id::text = $8
-       RETURNING *`,
-        [newStatus, newState, newProgress, newAssignedTo, reason.trim(), req.user.id, id, String(companyId)]
-      );
-
-      const updatedJob = result.rows[0];
-
-      // Log Audit Trail
-      logJobAudit({
-        companyId,
-        jobId: id,
-        userId: req.user.id,
-        userRole: req.user.role,
-        action: 'EMERGENCY_OVERRIDE',
-        oldState: curJob.state,
-        newState,
-        oldValue: { status: curJob.status, progress: curJob.progress, assignedTo: curJob.assigned_to },
-        newValue: { status: newStatus, progress: newProgress, assignedTo: newAssignedTo },
-        reason: reason.trim(),
-        metadata: { action_type },
-        ipAddress: req.ip,
-      });
-
-      res.json({ success: true, job: updatedJob, message: `Emergency override executed successfully (${action_type}).` });
-    } catch (err) {
-      console.error('POST /api/jobs/:id/override error:', err);
-      res.status(500).json({ message: err.message || 'Server error' });
+    const actor = req.user;
+    const companyId = actor?.companyId || actor?.company_id;
+    if (actor?.role !== 'owner' || !companyId) return res.status(403).json({ message: 'Only a company owner can execute an emergency override.' });
+    const { action_type, reason, new_progress, new_employee_id } = req.body || {};
+    if (!['force_complete','return_to_assigned','cancel_job','reassign','override_progress'].includes(action_type) ||
+        typeof reason !== 'string' || !reason.trim() || reason.trim().length > 1000 ||
+        (action_type === 'reassign' && !new_employee_id) ||
+        (action_type === 'override_progress' && (!Number.isInteger(new_progress) || new_progress < 0 || new_progress > 100))) {
+      return res.status(400).json({ message: 'A valid override action and reason are required.' });
     }
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const membership = await client.query("SELECT id FROM users WHERE id::text=$1 AND company_id::text=$2 AND role='owner' AND is_active=TRUE AND is_deleted IS NOT TRUE", [String(actor.id),String(companyId)]);
+      if (!membership.rows.length) throw new CloseoutError(403,'Current company owner membership required.');
+      const curJob = await lockJob(client, companyId, req.params.id);
+      // Invoice issuance also locks the job before writing. Keep the owner override
+      // under the same lock, so it cannot undo work that has already been invoiced.
+      const invoice = await client.query("SELECT id FROM invoices WHERE job_id::text=$1 AND company_id::text=$2 AND status NOT IN ('draft','cancelled') LIMIT 1", [String(curJob.id),String(companyId)]);
+      if (invoice.rows.length || ['billed_and_closed','closed','cancelled'].includes(String(curJob.status).toLowerCase()) || ['invoiced','paid','archived','cancelled'].includes(String(curJob.state).toLowerCase())) {
+        throw new CloseoutError(409,'Invoiced, closed or cancelled jobs cannot be changed by emergency override. Use financial reconciliation or owner support.');
+      }
+      const willComplete = action_type==='force_complete' || (action_type==='override_progress' && new_progress===100);
+      if (willComplete && String(curJob.source||'').startsWith('customer') && curJob.approval_status !== 'approved') throw new CloseoutError(409,'Customer job approval is required before completion.');
+      if (willComplete && curJob.status==='completed') {
+        await client.query('COMMIT');
+        return res.json({success:true,job:curJob,message:'Job has already been completed.'});
+      }
+      let nextStatus=curJob.status, nextState=curJob.state, progress=curJob.progress, assigned=curJob.assigned_to;
+      let resetAcceptance=false;
+      if (willComplete) { nextStatus='completed'; nextState='completed'; progress=100; }
+      else if (action_type==='return_to_assigned' || action_type==='reassign') {
+        if (action_type==='reassign') {
+          const staff=await client.query("SELECT id FROM users WHERE id::text=$1 AND company_id::text=$2 AND role IN ('employee','technician') AND is_active=TRUE AND is_deleted IS NOT TRUE",[String(new_employee_id),String(companyId)]);
+          if(!staff.rows.length) throw new CloseoutError(400,'Assigned employee not found in your company.');
+          assigned=staff.rows[0].id;
+        }
+        nextStatus='open'; nextState='assigned'; resetAcceptance=true;
+        if(Number(progress)>=100) progress=0;
+      } else if (action_type==='cancel_job') { nextStatus='cancelled'; nextState='cancelled'; }
+      else if (action_type==='override_progress') {
+        progress=new_progress;
+        if(curJob.status==='completed') { nextStatus=curJob.accepted_by?'in_progress':'open';nextState=curJob.accepted_by?'in_progress':'assigned'; }
+      }
+      const result=await client.query(
+        "UPDATE jobs SET status=$1,state=$2,progress=$3,assigned_to=$4,assigned_employee_id=$4,is_override=TRUE,override_reason=$5,override_by=$6,override_at=NOW(),completed_at=CASE WHEN $1='completed' THEN NOW() WHEN $1 IN ('open','in_progress') THEN NULL ELSE completed_at END,completed_by=CASE WHEN $1='completed' THEN $6 WHEN $1 IN ('open','in_progress') THEN NULL ELSE completed_by END,employee_status=CASE WHEN $1='completed' THEN 'completed' WHEN $9 THEN 'assigned' WHEN $1='in_progress' AND status='completed' THEN 'accepted' ELSE employee_status END,accepted_by=CASE WHEN $9 THEN NULL ELSE accepted_by END,accepted_at=CASE WHEN $9 THEN NULL ELSE accepted_at END,current_worker_id=CASE WHEN $9 THEN NULL ELSE current_worker_id END WHERE id::text=$7 AND company_id::text=$8 RETURNING *",
+        [nextStatus,nextState,progress,assigned,reason.trim(),actor.id,String(curJob.id),String(companyId),resetAcceptance]);
+      if(!result.rows.length)throw new CloseoutError(409,'Job changed during override.');
+      const updatedJob=result.rows[0];
+      await client.query('COMMIT');
+      try{invalidateHttpCache(companyId)}catch(_){}
+      try { logJobAudit({companyId,jobId:curJob.id,userId:actor.id,userRole:actor.role,action:'EMERGENCY_OVERRIDE',oldState:curJob.state,newState:nextState,
+        oldValue:{status:curJob.status,progress:curJob.progress,assignedTo:curJob.assigned_to},newValue:{status:nextStatus,progress,assignedTo:assigned},reason:reason.trim(),metadata:{action_type},ipAddress:req.ip}); } catch (_) {}
+      return res.json({success:true,job:updatedJob,message:'Emergency override recorded.'});
+    } catch(err) {
+      if(client)try{await client.query('ROLLBACK')}catch(_){}
+      if(err instanceof CloseoutError)return res.status(err.statusCode).json({message:err.message});
+      console.error('Emergency override failed:',err?.code||'UNEXPECTED_ERROR');
+      return res.status(500).json({message:'Could not confirm the emergency override.'});
+    } finally {if(client)client.release()}
   });
 
   module.exports = router;

@@ -145,7 +145,7 @@ class InvoiceService {
       await client.query('BEGIN');
       const jobRes = await client.query(
         `SELECT j.*, c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone
-         FROM jobs j LEFT JOIN customers c ON j.customer_id::text = c.id::text
+         FROM jobs j LEFT JOIN customers c ON j.customer_id::text = c.id::text AND c.company_id::text = j.company_id::text
          WHERE j.id::text = $1::text AND j.company_id::text = $2::text FOR UPDATE OF j`,
         [String(jobId), String(companyId)]
       );
@@ -294,7 +294,7 @@ class InvoiceService {
       `SELECT j.*, 
               c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone
        FROM jobs j
-       LEFT JOIN customers c ON j.customer_id::text = c.id::text
+       LEFT JOIN customers c ON j.customer_id::text = c.id::text AND c.company_id::text = j.company_id::text
        WHERE j.id::text = $1::text AND j.company_id::text = $2::text`,
       [String(identifier), String(companyId)]
     );
@@ -310,7 +310,7 @@ class InvoiceService {
           `SELECT j.*, 
                   c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone
            FROM jobs j
-           LEFT JOIN customers c ON j.customer_id::text = c.id::text
+           LEFT JOIN customers c ON j.customer_id::text = c.id::text AND c.company_id::text = j.company_id::text
            WHERE j.id::text = $1::text AND j.company_id::text = $2::text`,
           [String(invCheck.rows[0].job_id), String(companyId)]
         );
@@ -323,8 +323,8 @@ class InvoiceService {
         const invRow = invRowRes.rows[0];
         const itemsRes = await pool.query(
           `SELECT item_type, description, hsn_code, quantity, unit_price, total_amount 
-           FROM invoice_items WHERE invoice_id::text = $1::text ORDER BY id ASC`,
-          [String(invRow.id)]
+           FROM invoice_items WHERE invoice_id::text = $1::text AND company_id::text = $2::text ORDER BY id ASC`,
+          [String(invRow.id), String(companyId)]
         );
 
         return {
@@ -375,18 +375,16 @@ class InvoiceService {
     if (job.started_at && job.completed_at) {
       const startMs = new Date(job.started_at).getTime();
       const endMs = new Date(job.completed_at).getTime();
-      laborHours = Math.max(0.5, parseFloat(((endMs - startMs) / (1000 * 60 * 60)).toFixed(2)));
-    } else {
-      laborHours = 8.0; // Default estimate if untracked
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) laborHours = Number(((endMs - startMs) / (1000 * 60 * 60)).toFixed(2));
     }
 
     // Get hourly rate from company_settings (cached with 60s TTL) or default
-    let hourlyRate = parseFloat(job.hourly_rate) || 500.0;
+    let hourlyRate = Math.max(0, Number(job.hourly_rate) || 0);
     try {
       const { getCompanySetting } = require('./companySettingsService');
       const cachedRate = await getCompanySetting(companyId, 'hourly_rate', null, pool);
       if (cachedRate != null) {
-        hourlyRate = parseFloat(cachedRate) || hourlyRate;
+        if (Number.isFinite(Number(cachedRate)) && Number(cachedRate) >= 0) hourlyRate = Number(cachedRate);
       }
     } catch (_) {}
 
@@ -403,13 +401,29 @@ class InvoiceService {
 
       materialsUsed = materialsRes.rows.map((m) => ({
         item_name: m.item_name,
-        quantity: parseFloat(m.quantity || 1),
+        quantity: Number(m.quantity || 0),
         unit_cost: 0,
         total_cost: 0,
       }));
     } catch (mErr) {
       console.warn('[invoiceService] material_requests query non-fatal warning:', mErr.message);
     }
+
+    // A quotation is a commercial baseline, not an issued invoice. Preserve it
+    // for owner review without automatically charging its amounts.
+    let quotationReference = null;
+    try {
+      const quote = await pool.query(
+        "SELECT id,quotation_number,total_amount,labor_amount,spares_amount,travel_amount,to_jsonb(q)->>'version_number' AS version_number FROM service_quotations q WHERE q.company_id::text=$1 AND q.job_id::text=$2 AND q.status='converted_to_job' ORDER BY q.created_at DESC LIMIT 1",
+        [String(companyId), String(job.id)]
+      );
+      quotationReference = quote.rows[0] || null;
+    } catch (_) { /* optional quotation module */ }
+    const reviewWarnings = [];
+    if (!laborHours) reviewWarnings.push('No valid service start/end interval is recorded. Confirm actual billable hours.');
+    else reviewWarnings.push('Prefilled elapsed service time is not necessarily billable labor; verify before issuing.');
+    if (!hourlyRate) reviewWarnings.push('No hourly rate is configured. Enter the agreed rate if billing labor.');
+    if (materialsUsed.length) reviewWarnings.push('Approved material requests are not confirmed consumption. Verify quantities and actual unit prices.');
 
     // Check if an existing invoice already exists for this job or was queried via invoice ID
     let existingInvoice = null;
@@ -425,8 +439,8 @@ class InvoiceService {
         existingInvoice = invQuery.rows[0];
         const itemsRes = await pool.query(
           `SELECT item_type, description, hsn_code, quantity, unit_price, total_amount 
-           FROM invoice_items WHERE invoice_id::text = $1::text ORDER BY id ASC`,
-          [String(existingInvoice.id)]
+           FROM invoice_items WHERE invoice_id::text = $1::text AND company_id::text = $2::text ORDER BY id ASC`,
+          [String(existingInvoice.id), String(companyId)]
         );
         existingLineItems = itemsRes.rows;
       }
@@ -450,9 +464,11 @@ class InvoiceService {
           is_billable: job.is_billable,
         },
         existingInvoice,
+        quotationReference,
+        reviewWarnings: existingInvoice.status === "draft" ? reviewWarnings : [],
         prefilled: {
-          labour_hours: parseFloat(existingInvoice.labour_hours || laborHours),
-          labour_rate: parseFloat(existingInvoice.labour_rate || hourlyRate),
+          labour_hours: Number(existingInvoice.labour_hours ?? laborHours),
+          labour_rate: Number(existingInvoice.labour_rate ?? hourlyRate),
           materials_used: materialsUsed,
           line_items: existingLineItems,
           equipment_charges: parseFloat(existingInvoice.equipment_charges || 0),
@@ -483,6 +499,8 @@ class InvoiceService {
         customer_phone: job.customer_phone || '',
         is_billable: job.is_billable,
       },
+      quotationReference,
+      reviewWarnings,
       prefilled: {
         labour_hours: laborHours,
         labour_rate: hourlyRate,
@@ -520,6 +538,10 @@ class InvoiceService {
         [String(companyId), String(idempotencyKey)]
       );
       if (replay.rows.length) {
+        if (replay.rows[0].request_fingerprint !== requestFingerprint) {
+          const conflict = new Error('This invoice request key was already used for different invoice details; review the existing invoice.');
+          conflict.statusCode = 409; throw conflict;
+        }
         await client.query('COMMIT');
         return { success: true, invoice: replay.rows[0], reason: 'idempotent_replay' };
       }
@@ -540,7 +562,7 @@ class InvoiceService {
         `SELECT j.*, 
                 c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone
          FROM jobs j
-         LEFT JOIN customers c ON j.customer_id::text = c.id::text
+         LEFT JOIN customers c ON j.customer_id::text = c.id::text AND c.company_id::text = j.company_id::text
          WHERE j.id::text = $1::text AND j.company_id::text = $2::text
          FOR UPDATE OF j`,
         [String(jobId), String(companyId)]
@@ -558,7 +580,7 @@ class InvoiceService {
             `SELECT j.*, 
                     c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone
              FROM jobs j
-             LEFT JOIN customers c ON j.customer_id::text = c.id::text
+             LEFT JOIN customers c ON j.customer_id::text = c.id::text AND c.company_id::text = j.company_id::text
              WHERE j.id::text = $1::text AND j.company_id::text = $2::text
              FOR UPDATE OF j`,
             [String(invCheck.rows[0].job_id), String(companyId)]
@@ -592,6 +614,7 @@ class InvoiceService {
 
       const job = jobRes.rows[0];
       const actualJobId = job.id || null;
+      if (!job.is_direct_invoice && !job.is_production_order && job.is_billable === false) { const conflict = new Error('This service job is marked non-billable.'); conflict.statusCode = 409; throw conflict; }
       if (!job.is_direct_invoice && !job.is_production_order && !['completed', 'billed_and_closed'].includes(String(job.status || '').toLowerCase())) {
         const conflict = new Error('Invoices can only be issued for completed jobs');
         conflict.statusCode = 409;
@@ -623,6 +646,9 @@ class InvoiceService {
         const existingId = existingIssuedInv.rows[0].id;
         if (existingIssuedInv.rows[0].idempotency_key === idempotencyKey) {
           const issued = await client.query('SELECT * FROM invoices WHERE id = $1 AND company_id::text = $2::text', [existingId, String(companyId)]);
+          if (!issued.rows[0] || issued.rows[0].request_fingerprint !== requestFingerprint) {
+            const conflict = new Error('This invoice request key was already used for different invoice details.'); conflict.statusCode = 409; throw conflict;
+          }
           await client.query('COMMIT');
           return { success: true, invoice: issued.rows[0], reason: 'idempotent_replay' };
         }
@@ -962,6 +988,7 @@ class InvoiceService {
     try {
       await client.query('BEGIN');
       const idempotencyKey = updateData?.idempotency_key;
+      const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify({ companyId: String(companyId), parentInvoiceId: String(parentInvoiceId), disputeId: disputeId || null, updateData })).digest('hex');
       if (!idempotencyKey) {
         const err = new Error('Invoice reissue requires an idempotency key');
         err.statusCode = 400;
@@ -972,6 +999,9 @@ class InvoiceService {
         [String(companyId), String(idempotencyKey)]
       );
       if (replay.rows.length) {
+        if (replay.rows[0].request_fingerprint !== requestFingerprint) {
+          const conflict = new Error('This reissue request key was already used for different invoice details.'); conflict.statusCode = 409; throw conflict;
+        }
         await client.query('COMMIT');
         return { success: true, invoice: replay.rows[0], reason: 'idempotent_replay' };
       }
@@ -992,13 +1022,20 @@ class InvoiceService {
         conflict.statusCode = 409;
         throw conflict;
       }
-      const newVersionNumber = parent.version_number + 1;
+      if (parent.is_latest === false || ['draft','cancelled','paid'].includes(String(parent.status || '').toLowerCase())) {
+        const conflict = new Error('Only the latest issued, unpaid invoice can be reissued.'); conflict.statusCode = 409; throw conflict;
+      }
+      if (disputeId) {
+        const dispute = await client.query("SELECT id FROM invoice_disputes WHERE id::text=$1 AND invoice_id::text=$2 AND company_id::text=$3 AND status IN ('open','under_review') FOR UPDATE", [String(disputeId), String(parent.id), String(companyId)]);
+        if (!dispute.rows.length) { const conflict = new Error('Dispute does not belong to this invoice or is no longer open.'); conflict.statusCode = 409; throw conflict; }
+      }
+      const newVersionNumber = Number(parent.version_number || 1) + 1;
 
       let lineItems = Array.isArray(updateData.lineItems) ? updateData.lineItems : [];
       if (!lineItems.length) {
         const existingItems = await client.query(
-          'SELECT item_type, description, hsn_code, quantity, unit_price, total_amount FROM invoice_items WHERE invoice_id = $1 ORDER BY id',
-          [parent.id]
+          'SELECT item_type, description, hsn_code, quantity, unit_price, total_amount FROM invoice_items WHERE invoice_id = $1 AND company_id::text = $2::text ORDER BY id',
+          [parent.id, String(companyId)]
         );
         lineItems = existingItems.rows;
       }
@@ -1015,7 +1052,7 @@ class InvoiceService {
       });
 
       // Mark parent as is_latest = FALSE
-      await client.query(`UPDATE invoices SET is_latest = FALSE WHERE id = $1`, [parentInvoiceId]);
+      await client.query(`UPDATE invoices SET is_latest = FALSE WHERE id = $1 AND company_id::text = $2::text`, [parentInvoiceId, String(companyId)]);
 
       // Calculate totals for new version
       const labourHours = Number(updateData.labour_hours ?? parent.labour_hours ?? 0);
@@ -1042,7 +1079,7 @@ class InvoiceService {
           transport_charges, additional_charges, discount_amount, subtotal,
           is_inter_state, gst_rate, cgst, sgst, igst, total_tax,
           total_amount, amount_paid, amount_due, due_date, payment_terms,
-          customer_notes, internal_notes, idempotency_key, created_at, updated_at)
+          customer_notes, internal_notes, idempotency_key, request_fingerprint, created_at, updated_at)
          VALUES
          ($1, $2, $3, $4, $5, $6,
           $7, $8, $9, TRUE, 'issued',
@@ -1050,7 +1087,7 @@ class InvoiceService {
           $15, $16, $17, $18,
           $19, $20, $21, $22, $23, $24,
           $25, $26, $25, $27, $28,
-          $29, $30, $31, NOW(), NOW())
+          $29, $30, $31, $32, NOW(), NOW())
          RETURNING *`,
         [
           companyId,
@@ -1083,7 +1120,7 @@ class InvoiceService {
           parent.payment_terms,
           updateData.customer_notes || parent.customer_notes,
           `Reissued v${newVersionNumber} following dispute resolution`,
-          idempotencyKey,
+          idempotencyKey, requestFingerprint,
         ]
       );
 
@@ -1118,8 +1155,8 @@ class InvoiceService {
         await client.query(
           `UPDATE invoice_disputes 
            SET status = 'resolved', resolved_in_version = $1, updated_at = NOW() 
-           WHERE id = $2 AND company_id = $3`,
-          [newVersionNumber, disputeToResolve, companyId]
+           WHERE id = $2 AND company_id = $3 AND invoice_id = $4`,
+          [newVersionNumber, disputeToResolve, companyId, parent.id]
         );
       }
 

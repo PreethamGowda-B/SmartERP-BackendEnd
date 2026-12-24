@@ -62,6 +62,50 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Owner customer directory: bound page sizes and return honest pagination.
+router.get('/directory', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!['owner', 'admin'].includes(req.user?.role)) {
+    return res.status(403).json({ success: false, error: 'Owner or administrator access required.' });
+  }
+  const companyId = req.user?.companyId || req.user?.company_id;
+  if (!companyId) return res.status(401).json({ success: false, error: 'Company context is required.' });
+
+  const { q = '', id, page = '1' } = req.query;
+  if (typeof q !== 'string' || q.length > 100 ||
+      (id !== undefined && (typeof id !== 'string' || id.length > 100)) ||
+      typeof page !== 'string' || !/^[1-9]\d{0,4}$/.test(page)) {
+    return res.status(400).json({ success: false, error: 'Invalid directory filter.' });
+  }
+
+  const pageNumber = Number(page);
+  const pageSize = 25;
+  const params = [String(companyId)];
+  let where = 'company_id::text = $1 AND is_deleted IS NOT TRUE';
+  if (id) {
+    params.push(id);
+    where += ' AND id::text = $' + params.length;
+  } else if (q.trim()) {
+    params.push('%' + q.trim().replace(/[\\%_]/g, '\\$&') + '%');
+    const param = '$' + params.length;
+    where += ' AND (name ILIKE ' + param + ' OR email ILIKE ' + param + ' OR phone ILIKE ' + param + ')';
+  }
+  params.push(pageSize + 1, (pageNumber - 1) * pageSize);
+  const limit = '$' + (params.length - 1);
+  const offset = '$' + params.length;
+  try {
+    const result = await pool.query(
+      'SELECT id, name, email, phone, created_at FROM customers WHERE ' + where +
+      ' ORDER BY name, id LIMIT ' + limit + ' OFFSET ' + offset, params
+    );
+    return res.json({ success: true, customers: result.rows.slice(0, pageSize), page: pageNumber, hasMore: result.rows.length > pageSize });
+  } catch (err) {
+    console.error('Customer directory query failed:', err?.code || 'QUERY_FAILED');
+    return res.status(500).json({ success: false, error: 'Customer directory unavailable.' });
+  }
+});
+
+
 /**
  * GET /api/customers/:id
  * Retrieves a single customer by ID within the authenticated tenant.

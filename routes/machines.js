@@ -35,8 +35,8 @@ router.get('/', authenticateToken, async (req, res) => {
     let query = `
       SELECT m.*, COALESCE(c.name, c.email, 'Customer') as customer_name, COALESCE(p.plant_name, 'Main Plant') as plant_name
       FROM customer_machines m
-      LEFT JOIN customers c ON m.customer_id::text = c.id::text
-      LEFT JOIN customer_plants p ON m.plant_id::text = p.id::text
+      LEFT JOIN customers c ON m.customer_id::text = c.id::text AND c.company_id::text = m.company_id::text
+      LEFT JOIN customer_plants p ON m.plant_id::text = p.id::text AND p.company_id::text = m.company_id::text
       WHERE m.company_id::text = $1::text
     `;
     const params = [companyId];
@@ -201,8 +201,8 @@ router.get('/:id', authenticateToken, async (req, res) => {
     const machineRes = await pool.query(
       `SELECT m.*, c.name as customer_name, p.plant_name
        FROM customer_machines m
-       LEFT JOIN customers c ON m.customer_id::text = c.id::text
-       LEFT JOIN customer_plants p ON m.plant_id::text = p.id::text
+       LEFT JOIN customers c ON m.customer_id::text = c.id::text AND c.company_id::text = m.company_id::text
+       LEFT JOIN customer_plants p ON m.plant_id::text = p.id::text AND p.company_id::text = m.company_id::text
        WHERE m.id::text = $1::text AND m.company_id::text = $2::text`,
       [id, companyId]
     );

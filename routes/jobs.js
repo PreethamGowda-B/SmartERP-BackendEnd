@@ -225,8 +225,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
                   inv.version_number AS invoice_version_number,
                   inv.edited_count AS invoice_edited_count
            FROM jobs j
-           LEFT JOIN users u ON COALESCE(j.assigned_to, j.assigned_employee_id, j.accepted_by)::text = u.id::text
-           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text AND (inv.is_latest = TRUE OR inv.is_latest IS NULL)
+           LEFT JOIN users u ON COALESCE(j.assigned_to, j.assigned_employee_id, j.accepted_by)::text = u.id::text AND u.company_id::text = j.company_id::text
+           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text AND inv.company_id::text = j.company_id::text AND (inv.is_latest = TRUE OR inv.is_latest IS NULL)
            WHERE ${ownerWhere}
            ORDER BY j.id, inv.created_at DESC NULLS LAST
          ) sub
@@ -259,8 +259,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
                   inv.version_number AS invoice_version_number,
                   inv.edited_count AS invoice_edited_count
            FROM jobs j
-           LEFT JOIN users u ON j.assigned_to = u.id
-           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text
+           LEFT JOIN users u ON j.assigned_to = u.id AND u.company_id::text = j.company_id::text
+           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text AND inv.company_id::text = j.company_id::text
            WHERE ${empWhere}
            ORDER BY j.id
          ) sub
@@ -281,8 +281,8 @@ router.get('/', authenticateToken, cacheMiddleware(30), async (req, res) => {
                   inv.viewed_at AS invoice_viewed_at, inv.downloaded_at AS invoice_downloaded_at,
                   inv.total_amount AS invoice_total_amount
            FROM jobs j 
-           LEFT JOIN users u ON j.assigned_to = u.id
-           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text
+           LEFT JOIN users u ON j.assigned_to = u.id AND u.company_id::text = j.company_id::text
+           LEFT JOIN invoices inv ON inv.job_id::text = j.id::text AND inv.company_id::text = j.company_id::text
            WHERE ${staffWhere}
            ORDER BY j.id
          ) sub
@@ -367,8 +367,8 @@ router.get('/:id', authenticateToken, cacheMiddleware(30), async (req, res, next
               inv.version_number AS invoice_version_number,
               inv.edited_count AS invoice_edited_count
        FROM jobs j
-       LEFT JOIN users u ON COALESCE(j.assigned_to, j.assigned_employee_id, j.accepted_by)::text = u.id::text
-       LEFT JOIN invoices inv ON inv.job_id::text = j.id::text
+       LEFT JOIN users u ON COALESCE(j.assigned_to, j.assigned_employee_id, j.accepted_by)::text = u.id::text AND u.company_id::text = j.company_id::text
+       LEFT JOIN invoices inv ON inv.job_id::text = j.id::text AND inv.company_id::text = j.company_id::text
        WHERE j.id::text = $1
        LIMIT 1`,
       [String(id)]

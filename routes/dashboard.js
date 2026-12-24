@@ -15,7 +15,7 @@ router.get('/owner/metrics', authenticateToken, cacheMiddleware(60), async (req,
     }
 
     try {
-        const companyId = req.user.companyId;
+        const companyId = req.user.companyId || req.user.company_id;
         const policy = companyId ? await AttendancePolicy.getCompanyPolicy(companyId, pool) : AttendancePolicy.DEFAULT_ATTENDANCE_POLICY;
         const today = AttendancePolicy.localDate(new Date(), policy.timezone);
 
@@ -36,7 +36,7 @@ router.get('/owner/metrics', authenticateToken, cacheMiddleware(60), async (req,
                   j.created_at, j.assigned_to,
                   u.name AS assignee_name
                  FROM jobs j
-                 LEFT JOIN users u ON u.id = j.assigned_to
+                 LEFT JOIN users u ON u.id = j.assigned_to AND u.company_id::text = j.company_id::text
                  WHERE (
                      j.status IN ('active', 'in_progress', 'open')
                      OR COALESCE(j.employee_status, '') = 'accepted'
@@ -60,15 +60,18 @@ router.get('/owner/metrics', authenticateToken, cacheMiddleware(60), async (req,
         });
     } catch (err) {
         console.error('❌ Dashboard metrics error:', err.message);
-        res.status(500).json({ message: err.message });
+        res.status(500).json({ message: 'Dashboard data unavailable.' });
     }
 });
 
 // ─── GET /api/dashboard/owner/recent-activity ────────────────────────────────
-router.get('/owner/recent-activity', authenticateToken, cacheMiddleware(60), async (req, res) => {
+router.get('/owner/recent-activity', authenticateToken, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (!['owner', 'admin', 'super_admin'].includes(req.user?.role)) return res.status(403).json({ message: 'Owner access required.' });
+    if (!req.user?.companyId && !req.user?.company_id) return res.status(401).json({ message: 'Company context required.' });
     try {
         const userId = req.user.userId || req.user.id;
-        const companyId = req.user.companyId;
+        const companyId = req.user.companyId || req.user.company_id;
 
         // Pull notifications targeted to this owner or company-wide notifications (excluding other users' private reminders)
         let activities = [];
@@ -76,7 +79,7 @@ router.get('/owner/recent-activity', authenticateToken, cacheMiddleware(60), asy
             const notifResult = await pool.query(
                 `SELECT id, type, title, message, priority, created_at
                  FROM notifications
-                 WHERE (user_id = $1 OR (company_id = $2 AND user_id IS NULL))
+                 WHERE company_id::text = $2::text AND (user_id = $1 OR user_id IS NULL)
                  ORDER BY created_at DESC LIMIT 25`,
                 [userId, companyId]
             );
@@ -137,8 +140,49 @@ router.get('/owner/recent-activity', authenticateToken, cacheMiddleware(60), asy
         res.json(activities);
     } catch (err) {
         console.error('❌ Dashboard recent-activity error:', err.message);
-        res.status(500).json({ message: err.message });
+        res.status(500).json({ message: 'Dashboard data unavailable.' });
     }
+});
+
+// Read-only operational work queue. Each category reports unavailable
+// independently, so a database or optional-module failure cannot imply all clear.
+router.get('/owner/action-center', authenticateToken, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (!['owner', 'admin'].includes(req.user?.role)) {
+        return res.status(403).json({ message: 'Owner or administrator access required.' });
+    }
+    const companyId = req.user?.companyId || req.user?.company_id;
+    if (!companyId) return res.status(401).json({ message: 'Company context required.' });
+
+    const activeJobs = "company_id::text = $1 AND status IN ('active', 'in_progress', 'open', 'accepted') AND (source IS NULL OR source != 'customer' OR approval_status = 'approved')";
+    const queries = [
+        ['unassignedJobs', async () => pool.query(
+            "SELECT id::text, title, COUNT(*) OVER()::int AS total FROM jobs WHERE " + activeJobs +
+            " AND COALESCE(NULLIF(assigned_to::text, ''), NULLIF(assigned_employee_id::text, ''), NULLIF(accepted_by::text, '')) IS NULL ORDER BY created_at DESC, id LIMIT 3", [String(companyId)])],
+        ['priorityJobs', async () => pool.query(
+            "SELECT id::text, title, COUNT(*) OVER()::int AS total FROM jobs WHERE " + activeJobs +
+            " AND LOWER(priority) IN ('high', 'urgent', 'critical') ORDER BY created_at DESC, id LIMIT 3", [String(companyId)])],
+        ['lowStock', async () => pool.query(
+            "SELECT id::text, name AS title, COUNT(*) OVER()::int AS total FROM inventory_items WHERE company_id::text = $1 AND is_deleted IS NOT TRUE AND min_quantity > 0 AND quantity < min_quantity ORDER BY quantity::numeric / NULLIF(min_quantity, 0), id LIMIT 3", [String(companyId)])],
+        ['overdueInvoices', async () => {
+            const policy = await AttendancePolicy.getCompanyPolicy(companyId, pool);
+            const today = AttendancePolicy.localDate(new Date(), policy.timezone);
+            return pool.query(
+                "SELECT id::text, invoice_number AS title, COUNT(*) OVER()::int AS total FROM invoices WHERE company_id::text = $1 AND is_latest = TRUE AND LOWER(status) IN ('issued', 'sent', 'viewed', 'partially_paid', 'disputed') AND amount_due > 0 AND due_date < $2::date ORDER BY due_date, id LIMIT 3",
+                [String(companyId), today]);
+        }],
+    ];
+    const outcomes = await Promise.allSettled(queries.map(([, run]) => run()));
+    const groups = Object.fromEntries(outcomes.map((outcome, i) => {
+        const key = queries[i][0];
+        if (outcome.status === 'rejected') {
+            console.warn('Action center category unavailable:', key, outcome.reason?.code || 'QUERY_FAILED');
+            return [key, { count: null, records: [] }];
+        }
+        const rows = outcome.value.rows;
+        return [key, { count: rows.length ? Number(rows[0].total) : 0, records: rows.map(({ id, title }) => ({ id, title })) }];
+    }));
+    return res.json({ success: true, checkedAt: new Date().toISOString(), groups });
 });
 
 module.exports = router;

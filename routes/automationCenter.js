@@ -7,21 +7,22 @@ const { emitSystemEvent } = require('../helpers/eventBus');
 
 // ─── GET /api/automation-center (Fetch Active Zero-Code Rules) ─────────────
 router.get('/', authenticateToken, async (req, res) => {
+  if (!['owner', 'admin', 'super_admin'].includes(req.user?.role)) return res.status(403).json({ message: 'Owner or administrator access required.' });
   try {
     const companyId = req.user.companyId || req.user.company_id;
-    if (!companyId && req.user.role !== 'super_admin') {
-      return res.json({ success: true, rules: [] });
+    if (!companyId) {
+      return res.status(401).json({ success: false, message: "Company context is required." });
     }
 
     const result = await pool.query(
       `SELECT * FROM automation_rules WHERE company_id::text = $1::text ORDER BY created_at DESC`,
       [companyId.toString()]
-    ).catch(() => ({ rows: [] }));
+    );
 
     res.json({ success: true, rules: result.rows });
   } catch (err) {
     console.error('❌ Error fetching automation rules:', err.message);
-    res.status(500).json({ message: err.message || 'Server error' });
+    res.status(500).json({ message: 'Failed to retrieve automation rules.' });
   }
 });
 

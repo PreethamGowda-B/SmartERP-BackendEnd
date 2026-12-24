@@ -22,8 +22,8 @@ router.get('/', authenticateToken, async (req, res) => {
     let query = `
       SELECT q.*, c.name as customer_name, m.machine_name, m.serial_number, m.controller_type
       FROM service_quotations q
-      LEFT JOIN customers c ON q.customer_id::text = c.id::text
-      LEFT JOIN customer_machines m ON q.machine_id::text = m.id::text
+      LEFT JOIN customers c ON q.customer_id::text = c.id::text AND c.company_id::text = q.company_id::text
+      LEFT JOIN customer_machines m ON q.machine_id::text = m.id::text AND m.company_id::text = q.company_id::text
       WHERE 1=1
     `;
     const params = [];

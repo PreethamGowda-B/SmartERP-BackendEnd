@@ -86,7 +86,7 @@ router.post(
   [
   body('name').trim().notEmpty().withMessage('Item name is required').escape(),
   body('description').optional({ checkFalsy: true }).trim().escape(),
-  body('quantity').optional({ checkFalsy: true }).isInt().toInt(),
+  body('quantity').optional().isFloat({ min: 0, max: 999999999 }),
   body('min_quantity').optional({ checkFalsy: true }).isInt().toInt(),
   body('supplier_name').optional({ checkFalsy: true }).trim().escape(),
   body('supplier_contact').optional({ checkFalsy: true }).trim().escape(),
@@ -147,7 +147,7 @@ router.post(
             [
                 name.trim(),
                 description?.trim() || null,
-                parseInt(quantity) || 0,
+                Number(quantity) || 0,
                 imageUrl,
                 userId,
                 employeeName,
@@ -225,7 +225,7 @@ router.get('/', authenticateToken, async (req, res) => {
             return res.status(401).json({ message: 'Not authenticated or no company associated' });
         }
         let query = `SELECT 
-        id, name, description, quantity, image_url, employee_name, office_name, source_type, source_reference,
+        id, name, description, quantity, reserved_quantity, quantity-reserved_quantity AS available_quantity, image_url, employee_name, office_name, source_type, source_reference,
         created_by, created_at, updated_at, updated_by,
         category, unit, min_quantity,
         supplier_name, supplier_contact, supplier_email,
@@ -319,6 +319,7 @@ router.delete('/:id', authenticateToken, checkPermission('inventory:write'), asy
 
         res.json({ message: 'Inventory item deleted successfully' });
     } catch (err) {
+        if (['23514','23503'].includes(err.code)) return res.status(409).json({message:'This stock item has reserved stock or transaction history. Release reservations or archive it instead of deleting history.'});
         console.error('Error deleting inventory item:', err);
         res.status(500).json({ message: 'Server error' });
     }
@@ -347,7 +348,7 @@ router.put(
   [
   body('name').optional({ checkFalsy: true }).trim().escape(),
   body('description').optional({ checkFalsy: true }).trim().escape(),
-  body('quantity').optional({ checkFalsy: true }).isInt().toInt(),
+  body('quantity').optional().isFloat({ min: 0, max: 999999999 }),
   body('min_quantity').optional({ checkFalsy: true }).isInt().toInt(),
   body('supplier_name').optional({ checkFalsy: true }).trim().escape(),
   body('supplier_contact').optional({ checkFalsy: true }).trim().escape(),
@@ -377,7 +378,12 @@ router.put(
         }
 
         const oldItem = currentResult.rows[0];
+        if (quantity !== undefined && req.body.expected_quantity !== undefined && Number(req.body.expected_quantity) !== Number(oldItem.quantity)) {
+          return res.status(409).json({message:'Stock changed since you opened this item. Refresh and review the physical quantity.'});
+        }
+        if (quantity !== undefined && Number(quantity)<Number(oldItem.reserved_quantity||0)) return res.status(409).json({message:'Quantity cannot fall below stock reserved for jobs.'});
 
+        if(Number(oldItem.reserved_quantity||0)>0 && unit && unit!==oldItem.unit) return res.status(409).json({message:'Release reservations before changing the stock unit.'});
         // Validate category and unit
         const itemCategory = VALID_CATEGORIES.includes(category) ? category : oldItem.category;
         const itemUnit = VALID_UNITS.includes(unit) ? unit : oldItem.unit;
@@ -391,13 +397,7 @@ router.put(
             const uploadedUrl = await uploadInventoryImage(req.file, req.user.companyId);
             if (uploadedUrl) {
                 imageUrl = uploadedUrl;
-                // Clean up previous image from Cloudinary and decrement old quota
-                if (oldItem.image_url && oldItem.image_url !== uploadedUrl) {
-                    await deleteCloudinaryAsset(oldItem.image_url).catch(() => {});
-                }
-                if (oldItem.image_storage_key) {
-                    await removeCompanyStorageUsage(req.user.companyId, oldItem.image_storage_key).catch(() => {});
-                }
+                // Previous asset is retained until the item update succeeds.
             } else {
                 await removeCompanyStorageUsage(req.user.companyId, imageStorageKey);
                 imageStorageKey = null;
@@ -414,17 +414,17 @@ router.put(
         // Update item
         const result = await pool.query(
             `UPDATE inventory_items 
-             SET name = $1, description = $2, quantity = $3, image_url = $4,
+             SET name = $1, description = $2, quantity = CASE WHEN $3::numeric IS NULL THEN quantity ELSE $3::numeric END, image_url = $4,
                  category = $5, unit = $6, min_quantity = $7,
                  supplier_name = $8, supplier_contact = $9, supplier_email = $10,
                  updated_by = $11, updated_at = NOW(),
                  image_storage_key = $14, image_size_bytes = $15
-             WHERE id = $12 AND company_id = $13
+             WHERE id = $12 AND company_id = $13 AND ($3::numeric IS NULL OR quantity IS NOT DISTINCT FROM $16::numeric)
              RETURNING *`,
             [
                 name?.trim() || oldItem.name,
                 description?.trim() || oldItem.description,
-                quantity !== undefined ? parseInt(quantity) : oldItem.quantity,
+                quantity !== undefined && Number(quantity)!==Number(oldItem.quantity) ? Number(quantity) : null,
                 imageUrl,
                 itemCategory,
                 itemUnit,
@@ -436,14 +436,23 @@ router.put(
                 id,
                 req.user.companyId,
                 imageStorageKey || oldItem.image_storage_key || null,
-                imageStorageKey ? req.file.size : oldItem.image_size_bytes || null
+                imageStorageKey ? req.file.size : oldItem.image_size_bytes || null,
+                oldItem.quantity
             ]
         );
 
+        if (!result.rows.length) {
+            if (imageStorageKey) {
+                await deleteCloudinaryAsset(imageUrl).catch(()=>{});
+                await removeCompanyStorageUsage(req.user.companyId,imageStorageKey).catch(()=>{});
+            }
+            return res.status(409).json({message:"Stock changed during editing. Refresh and review."});
+        }
         const newItem = result.rows[0];
         const oldImageStorageKey = oldItem.image_storage_key || (oldItem.image_url ? `inventory-image:${oldItem.id}` : null);
         if (imageStorageKey && imageUrl && oldImageStorageKey && oldImageStorageKey !== imageStorageKey) {
-            await removeCompanyStorageUsage(req.user.companyId, oldImageStorageKey);
+            await removeCompanyStorageUsage(req.user.companyId, oldImageStorageKey).catch(()=>{});
+            if(oldItem.image_url && oldItem.image_url!==imageUrl) await deleteCloudinaryAsset(oldItem.image_url).catch(()=>{});
         }
 
         // Track changes in history
@@ -488,6 +497,7 @@ router.put(
             );
         });
     } catch (err) {
+        if (['23514','23503'].includes(err.code)) return res.status(409).json({message:'This stock item has reserved stock or transaction history. Release reservations or archive it instead of deleting history.'});
         console.error('Error updating inventory item:', err);
         res.status(500).json({ message: 'Server error updating inventory item' });
     }
@@ -528,6 +538,7 @@ router.patch('/:id/archive', authenticateToken, async (req, res) => {
 
         res.json({ message: 'Inventory item archived successfully', item: result.rows[0] });
     } catch (err) {
+        if (['23514','23503'].includes(err.code)) return res.status(409).json({message:'This stock item has reserved stock or transaction history. Release reservations or archive it instead of deleting history.'});
         console.error('Error archiving inventory item:', err);
         res.status(500).json({ message: 'Server error' });
     }
@@ -588,7 +599,7 @@ router.get('/:id/stock-transactions', authenticateToken, async (req, res) => {
                     t.purchase_bill_id, t.quantity, t.unit, t.invoice_number, t.performed_by,
                     u.name AS performed_by_name, t.created_at
                FROM inventory_stock_transactions t
-               LEFT JOIN users u ON u.id = t.performed_by
+               LEFT JOIN users u ON u.id = t.performed_by AND u.company_id::text=t.company_id
               WHERE t.inventory_item_id::text = $1::text AND t.company_id::text = $2::text
               ORDER BY t.created_at DESC`,
             [req.params.id, String(companyId)]
@@ -639,9 +650,9 @@ router.get('/low-stock', authenticateToken, async (req, res) => {
             `SELECT * FROM inventory_items 
              WHERE company_id = $1
              AND (is_deleted = FALSE OR is_deleted IS NULL)
-             AND quantity < min_quantity
+             AND quantity - reserved_quantity < min_quantity
              AND min_quantity > 0
-             ORDER BY (quantity::float / NULLIF(min_quantity, 0)) ASC`,
+             ORDER BY ((quantity-reserved_quantity)::float / NULLIF(min_quantity, 0)) ASC`,
             [companyId]
         );
 

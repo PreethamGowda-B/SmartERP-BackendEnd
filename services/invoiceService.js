@@ -614,6 +614,7 @@ class InvoiceService {
 
       const job = jobRes.rows[0];
       const actualJobId = job.id || null;
+      if (actualJobId && Number(job.open_material_reservations || 0) > 0) { const conflict = new Error('Settle or release all job material reservations before issuing an invoice.'); conflict.statusCode = 409; throw conflict; }
       if (!job.is_direct_invoice && !job.is_production_order && job.is_billable === false) { const conflict = new Error('This service job is marked non-billable.'); conflict.statusCode = 409; throw conflict; }
       if (!job.is_direct_invoice && !job.is_production_order && !['completed', 'billed_and_closed'].includes(String(job.status || '').toLowerCase())) {
         const conflict = new Error('Invoices can only be issued for completed jobs');
@@ -1721,10 +1722,11 @@ class InvoiceService {
           const stockUpdate = await client.query(
             `UPDATE inventory_items 
              SET quantity = quantity - $1, updated_at = NOW()
-             WHERE id = $2 AND company_id::text = $3::text AND quantity >= $1 RETURNING id`,
+             WHERE id = $2 AND company_id::text = $3::text AND quantity >= $1 AND quantity - reserved_quantity >= $1 AND NOT COALESCE(is_deleted,FALSE) RETURNING id,unit`,
             [item.quantity, item.inventory_item_id, String(companyId)]
           );
-          if (!stockUpdate.rows.length) throw new Error(`Insufficient or unavailable inventory for ${item.description}`);
+          if (!stockUpdate.rows.length) { const conflict=new Error(`Insufficient available inventory for ${item.description}`); conflict.statusCode=409; throw conflict; }
+          await client.query("INSERT INTO inventory_stock_transactions(company_id,inventory_item_id,transaction_type,source_type,source_reference,quantity,unit,performed_by) VALUES($1,$2,'issue','material_issue',$3,$4,$5,$6)",[String(companyId),item.inventory_item_id,'COUNTER-INVOICE:'+invoice.id,item.quantity,stockUpdate.rows[0].unit,userId||null]);
         }
       }
 

@@ -289,3 +289,17 @@ test('direct invoice idempotency replay returns the first invoice without a seco
     pool.connect = originalConnect;
   }
 });
+
+test('job billing cannot issue while physical stock reservations remain unsettled', async()=>{
+  const previous=pool.connect,seen=[];
+  pool.connect=async()=>({query:async(sql)=>{
+    seen.push(sql);
+    if(sql.includes('FROM jobs j'))return {rows:[{id:'job-pending-stock',company_id:'company-1',status:'completed',open_material_reservations:1}]};
+    return {rows:[]};
+  },release(){}});
+  try {
+    await assert.rejects(invoiceService.finalizeInvoice({companyId:'company-1',jobId:'job-pending-stock',userId:'owner-1',invoiceData:{idempotency_key:'invoice-material-guard-1',lineItems:[]}}),error=>error.statusCode===409&&/reservations/.test(error.message));
+    assert.ok(seen.includes('ROLLBACK'));
+    assert.ok(!seen.some(sql=>sql.includes('INSERT INTO invoices')));
+  }finally{pool.connect=previous}
+});

@@ -13,8 +13,8 @@ class InventoryService {
        WHERE company_id::text = $1
          AND (is_deleted = FALSE OR is_deleted IS NULL)
          AND min_quantity > 0
-         AND quantity < min_quantity
-       ORDER BY (quantity::float / NULLIF(min_quantity, 0)) ASC`,
+         AND quantity - reserved_quantity < min_quantity
+       ORDER BY ((quantity-reserved_quantity)::float / NULLIF(min_quantity, 0)) ASC`,
       [String(companyId)]
     );
 
@@ -31,7 +31,7 @@ class InventoryService {
     if (!companyId) throw new Error("Company ID is required.");
 
     let query = `
-      SELECT id, material_name, quantity, status, requested_by, created_at
+      SELECT id, item_name AS material_name, quantity, status, requested_by, created_at
       FROM material_requests
       WHERE company_id::text = $1
     `;

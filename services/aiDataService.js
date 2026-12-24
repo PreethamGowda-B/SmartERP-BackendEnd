@@ -218,7 +218,7 @@ class AIDataService {
         WHERE company_id::text = $1
           AND (is_deleted = FALSE OR is_deleted IS NULL)
           AND min_quantity > 0
-          AND quantity < min_quantity`,
+          AND quantity-reserved_quantity < min_quantity`,
       [String(companyId)]
     );
     return Number(result.rows?.[0]?.low_stock_count) || 0;

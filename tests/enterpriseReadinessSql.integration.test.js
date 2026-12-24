@@ -20,7 +20,7 @@ test('real SQL against disposable two-tenant PostgreSQL fixtures', { skip: !modu
     "CREATE TABLE jobs (id text PRIMARY KEY, company_id text, title text, status text, source text, approval_status text, alarm_code text, description text, created_at timestamp, priority text, assigned_to text, assigned_employee_id text, accepted_by text);" +
     "CREATE TABLE service_quotations (id text PRIMARY KEY, company_id text, title text, quotation_number text, created_at timestamp);" +
     "CREATE TABLE invoices (id text PRIMARY KEY, company_id text, is_latest boolean, invoice_number text, customer_name text, created_at timestamp, status text, amount_due numeric, due_date date);" +
-    "CREATE TABLE inventory_items (id text PRIMARY KEY, company_id text, name text, is_deleted boolean, quantity numeric, min_quantity numeric);" +
+    "CREATE TABLE inventory_items (id text PRIMARY KEY, company_id text, name text, is_deleted boolean, quantity numeric, min_quantity numeric,reserved_quantity numeric NOT NULL DEFAULT 0);" +
     "INSERT INTO customers VALUES ('cust-a','A','Acme A','a@example.test','111',false,now()),('cust-b','B','Acme B','b@example.test','222',false,now()),('cust-deleted','A','Acme deleted','old@example.test','333',true,now()),('cust-literal','A','Acme %_ literal',null,null,false,now());" +
     "INSERT INTO users VALUES ('emp-a','A','Acme engineer','eng@example.test','employee',false),('emp-b','B','Acme engineer B','beng@example.test','employee',false),('emp-deleted','A','Acme deleted engineer',null,'employee',true);" +
     "INSERT INTO customer_machines VALUES ('machine-a','A','Acme machine','01','OEM','M1','Controller'),('machine-b','B','Acme machine B','02','OEM','M2','Controller');" +

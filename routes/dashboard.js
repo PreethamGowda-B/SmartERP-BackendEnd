@@ -163,7 +163,7 @@ router.get('/owner/action-center', authenticateToken, async (req, res) => {
             "SELECT id::text, title, COUNT(*) OVER()::int AS total FROM jobs WHERE " + activeJobs +
             " AND LOWER(priority) IN ('high', 'urgent', 'critical') ORDER BY created_at DESC, id LIMIT 3", [String(companyId)])],
         ['lowStock', async () => pool.query(
-            "SELECT id::text, name AS title, COUNT(*) OVER()::int AS total FROM inventory_items WHERE company_id::text = $1 AND is_deleted IS NOT TRUE AND min_quantity > 0 AND quantity < min_quantity ORDER BY quantity::numeric / NULLIF(min_quantity, 0), id LIMIT 3", [String(companyId)])],
+            "SELECT id::text, name AS title, COUNT(*) OVER()::int AS total FROM inventory_items WHERE company_id::text = $1 AND is_deleted IS NOT TRUE AND min_quantity > 0 AND quantity-reserved_quantity < min_quantity ORDER BY (quantity-reserved_quantity)::numeric / NULLIF(min_quantity, 0), id LIMIT 3", [String(companyId)])],
         ['overdueInvoices', async () => {
             const policy = await AttendancePolicy.getCompanyPolicy(companyId, pool);
             const today = AttendancePolicy.localDate(new Date(), policy.timezone);

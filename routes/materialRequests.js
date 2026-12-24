@@ -3,6 +3,8 @@ const router = express.Router();
 const logger = require("../utils/logger");
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
+const { isAssigned } = require('../services/jobCloseoutService');
+const roleForAssignment = role => String(role||'').toLowerCase()==='staff'?'employee':role;
 const { createNotification, createNotificationForOwners } = require('../utils/notificationHelpers');
 
 router.use('/:requestId/purchase-bills', require('./materialPurchaseWorkflow'));
@@ -33,8 +35,8 @@ router.post('/', authenticateToken, async (req, res) => {
 
         // Get user name — cast both sides to text to support UUID and integer PKs
         const userResult = await pool.query(
-            'SELECT name, email, company_id FROM users WHERE id::text = $1::text',
-            [String(userId)]
+            'SELECT name, email, company_id FROM users WHERE id::text = $1::text AND company_id::text=$2::text AND COALESCE(is_active,TRUE) AND NOT COALESCE(is_deleted,FALSE)',
+            [String(userId),String(req.user.companyId||req.user.company_id||'')]
         );
 
         if (userResult.rows.length === 0) {
@@ -42,13 +44,14 @@ router.post('/', authenticateToken, async (req, res) => {
         }
 
         const userName = userResult.rows[0]?.name || userResult.rows[0]?.email || 'Unknown';
-        const companyId = req.user.companyId || userResult.rows[0]?.company_id || null;
+        const companyId = req.user.companyId || req.user.company_id;
+        if (!companyId) return res.status(403).json({message:'Company account required.'});
         if (job_id) {
             const job = await pool.query(
-                'SELECT id FROM jobs WHERE id::text = $1::text AND company_id::text = $2::text',
+                'SELECT * FROM jobs WHERE id::text = $1::text AND company_id::text = $2::text',
                 [String(job_id), String(companyId)]
             );
-            if (!job.rows.length) return res.status(404).json({ message: 'Job not found for this company' });
+            if (!job.rows.length || !isAssigned(job.rows[0],{...req.user,role:roleForAssignment(req.user.role)}) || [job.rows[0].assigned_to,job.rows[0].assigned_employee_id].some(id=>id&&String(id)!==String(userId))) return res.status(404).json({ message: 'Assigned job not found' });
         }
 
         const isValidUuid = (str) => typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
@@ -129,10 +132,10 @@ router.get('/', authenticateToken, async (req, res) => {
             const scopedCompanyId = companyId;
             query = `
                 SELECT 
-                    id, item_name, quantity, unit, urgency, description, status, purchase_status,
+                    id, item_name, quantity, unit, urgency, description, status, purchase_status, job_id,
                     requested_by, requested_by_name, created_at, updated_at,
                     reviewed_by, reviewed_at,
-                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by) AS reviewed_by_name
+                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id=material_requests.company_id) AS reviewed_by_name
                 FROM material_requests
                 WHERE company_id::text = $1::text
                 ORDER BY created_at DESC
@@ -142,10 +145,10 @@ router.get('/', authenticateToken, async (req, res) => {
             // Employees can only see their own requests in their current company.
             query = `
                 SELECT 
-                    id, item_name, quantity, unit, urgency, description, status, purchase_status,
+                    id, item_name, quantity, unit, urgency, description, status, purchase_status, job_id,
                     requested_by, requested_by_name, created_at, updated_at,
                     reviewed_by, reviewed_at,
-                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by) AS reviewed_by_name
+                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id=material_requests.company_id) AS reviewed_by_name
                 FROM material_requests
                 WHERE requested_by::text = $1::text AND company_id::text = $2::text
                 ORDER BY created_at DESC

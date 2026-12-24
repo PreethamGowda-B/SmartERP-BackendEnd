@@ -413,6 +413,14 @@ router.post('/:billId/verify', loadPlan, async (req, res) => {
       [companyId, request.id]
     );
     if (latestResult.rows[0]?.id !== String(bill.id)) { await client.query('ROLLBACK'); return res.status(409).json({ message: 'This invoice was superseded and cannot add stock.' }); }
+    if (bill.draft_status==='verified' && bill.receipt_transaction_id) {
+      const receipt=(await client.query("SELECT id,inventory_item_id,quantity,unit FROM inventory_stock_transactions WHERE id=$1 AND company_id=$2 AND material_request_id=$3 AND purchase_bill_id=$4 AND transaction_type='receipt'",[bill.receipt_transaction_id,companyId,request.id,bill.id])).rows[0];
+      if (!receipt || req.body?.received_confirmed!==true || (req.body?.inventory_item_id && String(req.body.inventory_item_id)!==String(receipt.inventory_item_id))) {
+        await client.query('ROLLBACK'); return res.status(409).json({message:'This purchase was already verified. Refresh to view recorded receipt.'});
+      }
+      await client.query('COMMIT');
+      return res.json({success:true,replayed:true,message:'Stock receipt was already recorded.',receipt_transaction_id:receipt.id,inventory_item_id:receipt.inventory_item_id,quantity:receipt.quantity,unit:receipt.unit});
+    }
     const discrepancies = Array.isArray(bill.discrepancies) ? bill.discrepancies : [];
     const decision = canFinalize({ bill, request, receivedConfirmed: req.body?.received_confirmed === true, acknowledgedDiscrepancies: req.body?.acknowledged_discrepancies || [] });
     if (!decision.ok) { await client.query('ROLLBACK'); return res.status(409).json({ message: decision.reason, missing_acknowledgements: decision.missingAcknowledgements }); }

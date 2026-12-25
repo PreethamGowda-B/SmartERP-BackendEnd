@@ -168,6 +168,7 @@ function installInvoiceReplayClient({ priorInvoice, throwOnInsert = false, missi
       if (sql.includes('FROM invoice_items WHERE invoice_id = $1 ORDER BY id')) return { rows: [] };
       if (sql.includes('FROM companies WHERE id::text = $1::text FOR UPDATE')) return { rows: [{ id: 'company-1' }] };
       if (sql.includes('SELECT invoice_number FROM invoices')) return { rows: [] };
+      if (sql.includes('SELECT table_name,data_type,numeric_scale FROM information_schema.columns')) return { rows: [{table_name:'inventory_items',data_type:'integer',numeric_scale:0},{table_name:'inventory_stock_transactions',data_type:'numeric',numeric_scale:null}] };
       if (sql.includes('FROM customers WHERE id = $1 AND company_id = $2')) {
         return { rows: [{ id: 'customer-1', name: 'Customer', email: 'customer@example.test', phone: '' }] };
       }

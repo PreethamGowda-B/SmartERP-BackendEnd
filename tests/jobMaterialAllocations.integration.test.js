@@ -123,5 +123,25 @@ test('real SQL: reservation, partial consumption, release, replay, tenant isolat
   const first=await post();assert.equal(first.status,200);assert.equal((await first.json()).replayed,false);
   const replay=await post();assert.equal(replay.status,200);assert.equal((await replay.json()).replayed,true);
   const released=await fetch(base+jobA+'/materials/'+httpKey+'/settle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consumed_quantity:'0'})});assert.equal(released.status,200);
+  // Production uses integer inventory_items.quantity. Reject fractions on
+  // reservation and settlement before the physical stock or ledger can round.
+  await db.exec('ALTER TABLE inventory_items ALTER COLUMN quantity TYPE integer USING quantity::integer; ALTER TABLE inventory_stock_transactions ALTER COLUMN quantity TYPE integer USING quantity::integer');
+  const stockBefore=(await db.query('SELECT quantity,reserved_quantity FROM inventory_items WHERE id=1')).rows[0];
+  const scaleResponse=await fetch(base+jobA+'/materials');assert.equal((await scaleResponse.json()).quantityScale,0);
+  const fractionalKey=randomUUID();
+  const fraction=await fetch(base+jobA+'/materials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:fractionalKey,inventory_item_id:'1',quantity:'1.5'})});
+  assert.equal(fraction.status,400);assert.match((await fraction.json()).message,/whole units/);
+  assert.deepEqual((await db.query('SELECT quantity,reserved_quantity FROM inventory_items WHERE id=1')).rows[0],stockBefore);
+  const integerKey=randomUUID();
+  const integerHold=await fetch(base+jobA+'/materials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:integerKey,inventory_item_id:'1',quantity:'2'})});
+  assert.equal(integerHold.status,200);
+  const integerEndpoint=base+jobA+'/materials/'+integerKey+'/settle';
+  const fractionSettlement=await fetch(integerEndpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consumed_quantity:'0.5'})});
+  assert.equal(fractionSettlement.status,400);
+  assert.equal((await db.query('SELECT quantity FROM inventory_items WHERE id=1')).rows[0].quantity,stockBefore.quantity);
+  const integerSettlement=await fetch(integerEndpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consumed_quantity:'1'})});
+  assert.equal(integerSettlement.status,200);
+  assert.equal((await db.query('SELECT quantity FROM inventory_items WHERE id=1')).rows[0].quantity,stockBefore.quantity-1);
+
 
 });

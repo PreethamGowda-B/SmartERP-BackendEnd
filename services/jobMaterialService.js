@@ -15,6 +15,24 @@ function decimal(value, places, allowZero=false) {
   if (!allowZero && scaled===0n) fail(400,'Quantity must be greater than zero.');
   return (scaled/10n**BigInt(places)).toString()+'.'+(scaled%10n**BigInt(places)).toString().padStart(places,'0');
 }
+// The existing production stock table uses integer quantities. PostgreSQL
+// silently rounds numeric assignments to integer or lower-scale columns.
+// The stock and issue-ledger columns must both represent the exact quantity.
+async function quantityScale(client) {
+  const {rows}=await client.query("SELECT table_name,data_type,numeric_scale FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('inventory_items','inventory_stock_transactions') AND column_name='quantity'");
+  if(rows.length!==2)fail(503,'Stock quantity precision is unavailable.');
+  const scales=rows.map(r=>{
+    if(['smallint','integer','bigint'].includes(r.data_type))return 0;
+    if(r.data_type==='numeric')return r.numeric_scale==null?3:Math.max(0,Math.min(3,Number(r.numeric_scale)));
+    fail(503,'Stock quantity storage is unsupported.');
+  });
+  return Math.min(...scales);
+}
+function requireQuantityScale(amount,scale) {
+  if(!Number.isInteger(scale)||scale<0||scale>3)fail(503,'Stock quantity precision is unavailable.');
+  const fraction=amount.split('.')[1]||'';
+  if(/[1-9]/.test(fraction.slice(scale)))fail(400,scale===0?'This inventory supports whole units only.':'Quantity exceeds supported stock precision ('+scale+' decimal places).');
+}
 function context(actor) {
   const companyId=String(actor?.companyId||actor?.company_id||'');
   const actorId=String(actor?.userId||actor?.id||'');
@@ -48,6 +66,7 @@ async function reserve(client,actor,jobId,input) {
   const item=(await client.query("SELECT id,name,unit FROM inventory_items WHERE id=$1 AND company_id::text=$2 AND NOT COALESCE(is_deleted,FALSE) FOR UPDATE",[itemId,companyId])).rows[0];
   if (!item) fail(404,'Stock item not found.');
   if (!item.unit || !String(item.unit).trim()) fail(409,'Set the stock item unit before reserving it.');
+  requireQuantityScale(quantity,await quantityScale(client));
   const changed=await client.query("UPDATE inventory_items SET reserved_quantity=reserved_quantity+$1::numeric,updated_at=NOW() WHERE id=$2 AND company_id::text=$3 AND quantity-reserved_quantity >= $1::numeric RETURNING id",[quantity,itemId,companyId]);
   if (!changed.rows.length) fail(409,'Not enough available stock. Receive stock or reduce the reservation.');
   const allocation=(await client.query("INSERT INTO job_material_allocations(company_id,id,job_id,inventory_item_id,item_name,unit,reserved_quantity,reserved_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *",[companyId,id,job.id,item.id,item.name,item.unit,quantity,actorId])).rows[0];
@@ -68,13 +87,14 @@ async function settle(client,actor,jobId,allocationId,input) {
     return {allocation:row,replayed:true};
   }
   if (Number(consumed)>Number(row.reserved_quantity)) fail(400,'Consumed quantity cannot exceed the reservation.');
+  requireQuantityScale(consumed,await quantityScale(client));
   if (Number(consumed)>0) {
     const issued=await client.query("SELECT id FROM invoices WHERE company_id::text=$1 AND job_id::text=$2 AND status NOT IN ('draft','cancelled') LIMIT 1",[companyId,String(job.id)]);
     if (issued.rows.length) fail(409,'An issued invoice already exists. Release unused stock or request a controlled finance correction.');
   }
   const stock=await client.query("UPDATE inventory_items SET reserved_quantity=reserved_quantity-$1::numeric,quantity=quantity-$2::numeric,updated_at=NOW(),updated_by=$3 WHERE id=$4 AND company_id::text=$5 AND reserved_quantity >= $1::numeric AND quantity >= $2::numeric AND unit=$6 AND NOT COALESCE(is_deleted,FALSE) RETURNING id",[row.reserved_quantity,consumed,actorId,row.inventory_item_id,companyId,row.unit]);
   if (!stock.rows.length) fail(409,'Stock reconciliation is required before settlement.');
-  if (Number(consumed)>0) await client.query("INSERT INTO inventory_stock_transactions(company_id,inventory_item_id,transaction_type,source_type,source_reference,quantity,unit,performed_by) VALUES($1,$2,'issue','material_issue',$3,$4,$5,$6)",[companyId,row.inventory_item_id,'JOB-MATERIAL:'+row.id,consumed,row.unit,actorId]);
+  if (Number(consumed)>0) await client.query("INSERT INTO inventory_stock_transactions(company_id,inventory_item_id,transaction_type,source_type,source_reference,quantity,unit,performed_by) VALUES($1,$2,'issue','material_issue',$3,$4::numeric,$5,$6)",[companyId,row.inventory_item_id,'JOB-MATERIAL:'+row.id,consumed,row.unit,actorId]);
   const allocation=(await client.query("UPDATE job_material_allocations SET state='settled',consumed_quantity=$1,actual_cost=$2,cost_reference=$3,cost_recorded_by=CASE WHEN $2::numeric IS NOT NULL THEN $4::uuid ELSE NULL END,cost_recorded_at=CASE WHEN $2::numeric IS NOT NULL THEN NOW() ELSE NULL END,settled_by=$4,settled_at=NOW() WHERE company_id=$5 AND id=$6 RETURNING *",[consumed,cost,reference||null,actorId,companyId,row.id])).rows[0];
   const jobUpdate=await client.query('UPDATE jobs SET open_material_reservations=open_material_reservations-1 WHERE id=$1 AND company_id::text=$2 AND open_material_reservations>0 RETURNING id',[job.id,companyId]);
   if (!jobUpdate.rows.length) fail(409,'Job reservation reconciliation is required.');
@@ -104,6 +124,6 @@ async function read(client,actor,jobId,search) {
   const invoice=(await client.query("SELECT invoice_number,subtotal,status FROM invoices WHERE company_id::text=$1 AND job_id::text=$2 AND is_latest=TRUE AND status NOT IN ('draft','cancelled') ORDER BY created_at DESC LIMIT 1",[companyId,String(job.id)])).rows[0]||null;
   const items=(await client.query("SELECT id,name,unit,quantity,reserved_quantity,quantity-reserved_quantity AS available_quantity FROM inventory_items WHERE company_id::text=$1 AND NOT COALESCE(is_deleted,FALSE) AND quantity>reserved_quantity AND unit IS NOT NULL AND POSITION(LOWER($2) IN LOWER(name))>0 ORDER BY name,id LIMIT 50",[companyId,String(search||'').slice(0,100)])).rows;
   const canReserve=['open','assigned','accepted','in_progress','active','paused','waiting_material','waiting_customer','pending'].includes(String(job.status||'').toLowerCase()) && !invoice && !['cancelled','archived','closed','completed','verified','invoiced','paid','under_review'].includes(String(job.state||'').toLowerCase()) && (!String(job.source||'').startsWith('customer')||job.approval_status==='approved');
-  return {allocations,summary,invoice,items,requests,canReserve};
+  return {allocations,summary,invoice,items,requests,canReserve,quantityScale:await quantityScale(client)};
 }
-module.exports={reserve,settle,recordCost,read,decimal,MaterialError};
+module.exports={reserve,settle,recordCost,read,decimal,quantityScale,requireQuantityScale,MaterialError};

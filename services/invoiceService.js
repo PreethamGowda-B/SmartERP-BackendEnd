@@ -1653,6 +1653,13 @@ class InvoiceService {
         };
       });
 
+      // Validate physical stock precision before creating invoice or ledger records.
+      const stockLines=processedLineItems.filter(item=>item.inventory_item_id);
+      if(stockLines.length){
+        const {quantityScale,requireQuantityScale,decimal}=require('./jobMaterialService');
+        const scale=Math.min(2,await quantityScale(client));
+        for(const item of stockLines)requireQuantityScale(decimal(item.quantity,3),scale);
+      }
       // Additional charges & discounts
       const equipmentCharges = parseFloat(invoiceData.equipment_charges || 0);
       const transportCharges = parseFloat(invoiceData.transport_charges || 0);
@@ -1739,12 +1746,12 @@ class InvoiceService {
         if (item.inventory_item_id) {
           const stockUpdate = await client.query(
             `UPDATE inventory_items 
-             SET quantity = quantity - $1, updated_at = NOW()
+             SET quantity = quantity - $1::numeric, updated_at = NOW()
              WHERE id = $2 AND company_id::text = $3::text AND quantity >= $1 AND quantity - reserved_quantity >= $1 AND NOT COALESCE(is_deleted,FALSE) RETURNING id,unit`,
             [item.quantity, item.inventory_item_id, String(companyId)]
           );
           if (!stockUpdate.rows.length) { const conflict=new Error(`Insufficient available inventory for ${item.description}`); conflict.statusCode=409; throw conflict; }
-          await client.query("INSERT INTO inventory_stock_transactions(company_id,inventory_item_id,transaction_type,source_type,source_reference,quantity,unit,performed_by) VALUES($1,$2,'issue','material_issue',$3,$4,$5,$6)",[String(companyId),item.inventory_item_id,'COUNTER-INVOICE:'+invoice.id,item.quantity,stockUpdate.rows[0].unit,userId||null]);
+          await client.query("INSERT INTO inventory_stock_transactions(company_id,inventory_item_id,transaction_type,source_type,source_reference,quantity,unit,performed_by) VALUES($1,$2,'issue','material_issue',$3,$4::numeric,$5,$6)",[String(companyId),item.inventory_item_id,'COUNTER-INVOICE:'+invoice.id,item.quantity,stockUpdate.rows[0].unit,userId||null]);
         }
       }
 

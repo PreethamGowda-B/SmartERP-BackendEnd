@@ -1606,11 +1606,32 @@ router.post("/login", async (req, res) => {
 // ✅ Refresh Token Route (Secure Single-Use Rotation & Replay Protection)
 // ---------------------------------------------
 router.post("/refresh", async (req, res) => {
-  // Try dual-context cookies first, then generic fallback, then body
-  const token = req.cookies?.[COOKIE_REFRESH_ADMIN] ||
-    req.cookies?.[COOKIE_REFRESH_USER] ||
-    req.cookies?.refresh_token ||
-    req.body?.refreshToken;
+  // Match cookie precedence with requestAuthToken.js: only prefer the
+  // superadmin cookie when the request comes from the Super Admin origin so a
+  // stale platform cookie cannot override a fresh staff/employee session.
+  const superAdminOrigin = (process.env.SUPERADMIN_FRONTEND_ORIGIN || "https://superadmin.prozync.in").replace(/\/+$/, "").toLowerCase();
+  const requestOrigin = String(req.headers.origin || "").replace(/\/+$/, "").toLowerCase();
+  let isSuperAdminContext = Boolean(requestOrigin && requestOrigin === superAdminOrigin);
+  if (!isSuperAdminContext && req.headers.referer) {
+    try {
+      isSuperAdminContext = new URL(req.headers.referer).origin.toLowerCase() === superAdminOrigin;
+    } catch (_) {}
+  }
+
+  const refreshCandidates = isSuperAdminContext
+    ? [
+        [COOKIE_REFRESH_ADMIN, req.cookies?.[COOKIE_REFRESH_ADMIN]],
+        [COOKIE_REFRESH_USER, req.cookies?.[COOKIE_REFRESH_USER]],
+        ["refresh_token", req.cookies?.refresh_token],
+        ["body", req.body?.refreshToken],
+      ]
+    : [
+        [COOKIE_REFRESH_USER, req.cookies?.[COOKIE_REFRESH_USER]],
+        ["refresh_token", req.cookies?.refresh_token],
+        ["body", req.body?.refreshToken],
+        [COOKIE_REFRESH_ADMIN, req.cookies?.[COOKIE_REFRESH_ADMIN]],
+      ];
+  const [tokenSource, token] = refreshCandidates.find(([, value]) => Boolean(value)) || ["none", null];
 
   if (!token) {
     console.warn("⚠️ Refresh attempt failed: No refresh token provided");
@@ -1633,7 +1654,7 @@ router.post("/refresh", async (req, res) => {
 
     if (tokenResult.rows.length === 0) {
       await client.query("ROLLBACK");
-      console.warn("⚠️ Refresh attempt failed: Token not found in database.");
+      console.warn(`⚠️ Refresh attempt failed: Token not found in database (source: ${tokenSource}).`);
       return res.status(401).json({ message: "Invalid refresh token" });
     }
 
@@ -2191,8 +2212,8 @@ async function completeEmployeeOnboardingHandler(req, res) {
 
       // 7. Store hashed refresh token safely
       await client.query(
-        `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, user_agent, ip_address)
-         VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), $4, $5)`,
+        `INSERT INTO refresh_tokens (user_id, token, token_family, expires_at, created_at, last_activity_at, user_agent, ip_address)
+         VALUES ($1::uuid, $2, $3::uuid, NOW() + INTERVAL '30 days', NOW(), NOW(), $4, $5)`,
         [updatedUser.id, hashToken(newRefreshToken), tokenFamily, req.headers["user-agent"] || null, req.ip || null]
       );
 

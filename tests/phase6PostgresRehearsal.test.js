@@ -1,7 +1,8 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module'),{randomUUID}=require('node:crypto');
 const enabled=process.env.SMARTERP_PHASE6_MARKER==='disposable-loopback-cluster';
-test('Phase 6 real PostgreSQL: JWT/RLS isolation, concurrent quotation-to-payment and cost-review rehearsal',{skip:!enabled,timeout:120000},async t=>{
+const browserFixture=enabled&&process.env.SMARTERP_PHASE7_BROWSER_FIXTURE==='1';
+test('Phase 6 real PostgreSQL: JWT/RLS isolation, concurrent quotation-to-payment and cost-review rehearsal',{skip:!enabled,timeout:browserFixture?720000:120000},async t=>{
  const {Pool}=require('pg'),port=Number(process.env.SMARTERP_PHASE6_PORT);
  assert.ok(port>1024&&port<=65535&&process.env.SMARTERP_PHASE6_PASSWORD?.length>=32);
  // NEVER use DATABASE_URL or a default PostgreSQL instance.
@@ -86,6 +87,54 @@ test('Phase 6 real PostgreSQL: JWT/RLS isolation, concurrent quotation-to-paymen
  const signed=(id,companyId,role,extra={})=>jwt.sign({id,companyId,role,...extra},process.env.JWT_SECRET,{expiresIn:'15m'});
  const ownerToken=signed(ownerA,A,'owner'),foreignToken=signed(ownerB,B,'owner'),techToken=signed(tech,A,'employee'),custToken=signed(customerA,A,'customer'),custBToken=signed(customerB,B,'customer'),platformToken=signed(platform,null,'super_admin');
  const app=express();app.use(express.json({limit:'2mb'}));app.use(cookieParser());
+ let fixtureJob=null;
+ if(browserFixture){
+  const {randomBytes}=require('node:crypto');
+  const fixtureRefresh=new Map();
+  const fixtureProfiles=[
+   {id:ownerA,userId:ownerA,companyId:A,company_id:A,role:'owner',email:'owner-a@example.test',name:'Synthetic Owner A',company_name:'Synthetic Company A',is_active:true},
+   {id:ownerB,userId:ownerB,companyId:B,company_id:B,role:'owner',email:'owner-b@example.test',name:'Synthetic Owner B',company_name:'Synthetic Company B',is_active:true},
+   {id:tech,userId:tech,companyId:A,company_id:A,role:'employee',email:'tech-a@example.test',name:'Synthetic Technician',is_active:true},
+   {id:customerA,customerId:customerA,companyId:A,company_id:A,role:'customer',email:'a@example.test',name:'Synthetic Customer A',is_active:true},
+  ];
+  const profile=id=>fixtureProfiles.find(x=>x.id===id);
+  // Exact loopback origin only. No real credentials or external integrations.
+  app.use((req,res,next)=>{
+   if(req.headers.origin==='http://127.0.0.1:3001'){res.set('Access-Control-Allow-Origin',req.headers.origin);res.set('Access-Control-Allow-Credentials','true');res.set('Access-Control-Allow-Headers','Authorization,Content-Type,x-company-id,x-request-id');res.set('Access-Control-Allow-Methods','GET,POST,PATCH,PUT,DELETE,OPTIONS');res.set('Vary','Origin')}
+   if(req.method==='OPTIONS')return res.sendStatus(204);next();
+  });
+  function authenticateFixture(req,res,customer=false){
+   const person=fixtureProfiles.find(p=>p.email===req.body?.email&&(p.role==='customer')===customer);
+   if(!person||req.body?.password!=='SyntheticTest!2026')return res.status(401).json({message:'Invalid synthetic fixture credentials'});
+   const token=signed(person.id,person.companyId,person.role),refresh=randomBytes(24).toString('hex');
+   fixtureRefresh.set(refresh,person.id);
+   const prefix=customer?'customer':'user';
+   res.cookie(prefix+'_access_token',token,{httpOnly:true,sameSite:'lax',path:'/'});
+   res.cookie(prefix+'_refresh_token',refresh,{httpOnly:true,sameSite:'lax',path:'/'});
+   return res.json({success:true,user:person,customer:person,accessToken:token,refreshToken:refresh,token});
+  }
+  app.post('/api/auth/login',(req,res)=>authenticateFixture(req,res));
+  app.post('/api/customer/auth/login',(req,res)=>authenticateFixture(req,res,true));
+  app.post('/api/auth/refresh',(req,res)=>{
+   const old=req.cookies.user_refresh_token||req.body?.refreshToken,person=profile(fixtureRefresh.get(old));
+   if(!person||person.role==='customer')return res.status(401).json({message:'Synthetic session unavailable'});
+   const accessToken=signed(person.id,person.companyId,person.role);
+   res.cookie('user_access_token',accessToken,{httpOnly:true,sameSite:'lax',path:'/'});
+   return res.json({success:true,accessToken,refreshToken:old,user:person});
+  });
+  app.post('/api/auth/logout',(req,res)=>{fixtureRefresh.delete(req.cookies.user_refresh_token);res.clearCookie('user_access_token');res.clearCookie('user_refresh_token');res.json({success:true})});
+  app.get('/api/auth/me',authenticateToken,(req,res)=>res.json(profile(req.user.id)));
+  app.get('/api/settings/profile',authenticateToken,(req,res)=>res.json({user:profile(req.user.id)}));
+  app.get('/api/settings/company',authenticateToken,(req,res)=>res.json({name:'Synthetic Company '+(req.user.companyId===A?'A':'B')}));
+  app.get('/api/subscription/status',authenticateToken,(req,res)=>res.json({success:true,plan:{id:'starter',name:'Starter'},status:'active',is_on_trial:false,subscription_status:'active',features:{},limits:{}}));
+  app.get('/api/jobs/:id',authenticateToken,async(req,res)=>{
+   const result=await pool.query('SELECT j.*,c.name AS customer_name,i.id AS invoice_id,i.status AS invoice_status,i.invoice_number FROM jobs j LEFT JOIN customers c ON c.id=j.customer_id AND c.company_id=j.company_id LEFT JOIN invoices i ON i.job_id=j.id AND i.company_id=j.company_id WHERE j.id::text=$1 AND j.company_id::text=$2 LIMIT 1',[req.params.id,req.user.companyId]);
+   const j=result.rows[0];if(!j)return res.status(404).json({message:'Job not found.'});return res.json({job:j});
+  });
+  app.get('/api/customers',authenticateToken,async(req,res)=>{const rows=(await pool.query('SELECT id,name,email,phone FROM customers WHERE company_id::text=$1 AND NOT is_deleted ORDER BY name',[req.user.companyId])).rows;return res.json({customers:rows,page:1,total:rows.length})});
+  app.get('/fixture/status',(_req,res)=>res.json({fixture:true,ready:fixtureJob!==null,jobId:fixtureJob,otherJobId:otherJob,frontend:'http://127.0.0.1:3001',notice:'Synthetic local fixture only; no real services.'}));
+ }
+
  app.get('/staff',authenticateToken,async(req,res)=>{const rows=(await pool.query('SELECT id::text FROM jobs ORDER BY id')).rows;res.json({role:req.user.role,companyId:req.user.companyId,rows})});
  app.get('/customer',authenticateCustomer,(req,res)=>res.json({id:req.customer.id,companyId:req.customer.companyId}));
  app.use('/api/quotations',require('../routes/quotations'));
@@ -98,7 +147,7 @@ test('Phase 6 real PostgreSQL: JWT/RLS isolation, concurrent quotation-to-paymen
  // test exercises real financial transactions without network integrations.
  app.post('/invoice/:jobId',authenticateToken,async(req,res)=>{if(req.user.role!=='owner')return res.sendStatus(403);try{res.json(await invoiceSvc.finalizeInvoice({companyId:req.user.companyId,jobId:req.params.jobId,userId:req.user.id,invoiceData:req.body}))}catch(e){res.status(e.statusCode||500).json({message:e.message})}});
  app.post('/payment/:invoiceId',authenticateToken,async(req,res)=>{if(req.user.role!=='owner')return res.sendStatus(403);try{res.json(await invoiceSvc.recordPayment({...req.body,companyId:req.user.companyId,invoiceId:req.params.invoiceId,recordedBy:req.user.id}))}catch(e){res.status(e.statusCode||500).json({message:e.message})}});
- const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s))});t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const server=await new Promise((resolve,reject)=>{const s=app.listen(browserFixture?3999:0,'127.0.0.1',()=>resolve(s));s.once('error',reject)});t.after(()=>new Promise(resolve=>server.close(resolve)));
  const base='http://127.0.0.1:'+server.address().port;
  async function req(endpoint,token=ownerToken,body,headers={}){
   const r=await fetch(base+endpoint,{method:body===undefined?'GET':'POST',headers:{...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -191,4 +240,13 @@ test('Phase 6 real PostgreSQL: JWT/RLS isolation, concurrent quotation-to-paymen
  assert.equal((await admin.query("SELECT count(*)::int n FROM invoices")).rows[0].n,2);
 
  console.log('Verified concurrent conversion, reservation, settlement, proof, acknowledgment, invoice, payment and reviewed contribution with independent PostgreSQL connections.');
+ if(browserFixture){
+  fixtureJob=job;
+  // Keep local fixture available only for the browser acceptance window.
+  const stop=process.env.SMARTERP_PHASE7_STOP_FILE,until=Date.now()+10*60*1000;
+  console.log('BROWSER_FIXTURE_READY '+JSON.stringify({frontend:'http://127.0.0.1:3001',jobId:job,otherJobId:otherJob,stopFile:stop}));
+  while(Date.now()<until&&!fs.existsSync(stop))await new Promise(r=>setTimeout(r,500));
+  console.log('Browser acceptance window closed; fixture server will shut down.');
+ }
+
 });

@@ -5,7 +5,7 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { pool } = require("../db");
 const logActivity = require("../helpers/logActivity");
-const { authenticateToken } = require("../middleware/authMiddleware");
+const { authenticateToken, authenticateOnboardingEmployee } = require("../middleware/authMiddleware");
 const { isUserAccountActive } = require('../middleware/authAccountState');
 const passport = require("passport");
 const GoogleStrategy = require("passport-google-oauth20").Strategy;
@@ -1889,15 +1889,25 @@ router.post("/refresh", async (req, res) => {
 // ---------------------------------------------
 // ✅ Get Current User Profile (Fresh from DB)
 // ---------------------------------------------
-router.get("/me", authenticateToken, async (req, res) => {
+router.get("/me", authenticateOnboardingEmployee, async (req, res) => {
   const userId = req.user.userId || req.user.id;
   try {
-    const result = await pool.query(
-        `SELECT id, name, email, role, company_id, company_code,
-                NULLIF(to_jsonb(users)->>'avatar_url', '') AS avatar_url
-         FROM users WHERE id = $1`,
-        [userId]
-      );
+    const isUnlinkedEmployee = !req.user.companyId && req.user.role === "employee";
+    const result = isUnlinkedEmployee
+      ? await storage.run({ isWebRequest: true, bypassRls: true, userId }, () =>
+          pool.query(
+            `SELECT id, name, email, role, company_id, company_code,
+                    NULLIF(to_jsonb(users)->>'avatar_url', '') AS avatar_url
+             FROM users WHERE id = $1 AND company_id IS NULL`,
+            [userId]
+          )
+        )
+      : await pool.query(
+          `SELECT id, name, email, role, company_id, company_code,
+                  NULLIF(to_jsonb(users)->>'avatar_url', '') AS avatar_url
+           FROM users WHERE id = $1`,
+          [userId]
+        );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ message: "User not found" });
@@ -2227,7 +2237,7 @@ async function completeEmployeeOnboardingHandler(req, res) {
   });
 }
 
-router.post("/employee/onboarding", authenticateToken, completeEmployeeOnboardingHandler);
+router.post("/employee/onboarding", authenticateOnboardingEmployee, completeEmployeeOnboardingHandler);
 
 // ---------------------------------------------
 // ✅ Get Company Settings (Authenticated)

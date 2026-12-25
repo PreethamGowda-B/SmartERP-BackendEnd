@@ -35,7 +35,8 @@ try {
   }
 } catch (_) {}
 
-async function authenticateToken(req, res, next) {
+function createAuthenticateToken({ allowUnlinkedEmployee = false } = {}) {
+return async function authenticateToken(req, res, next) {
   const token = selectRequestAuthToken(req);
   const requestPath = getRequestPath(req);
   const isAdminRoute = isSuperAdminRoute(requestPath);
@@ -104,7 +105,7 @@ async function authenticateToken(req, res, next) {
       return res.status(403).json({ message: "Access denied: Customer tokens cannot access staff endpoints" });
     }
     
-    const claims=normalizedClaims(payload);
+    const claims=normalizedClaims(payload, false, { allowUnlinkedEmployee });
     if(!claims)return res.status(401).json({message:'Invalid or outdated access token. Please sign in again.',error:'invalid_access_claims'});
     const userId=claims.id;
     let membership;
@@ -144,7 +145,7 @@ async function authenticateToken(req, res, next) {
     // single lookup. Redis active-state cache is never sufficient authorization.
     try {
       const {pool}=require('../db');
-      membership=await storage.run({isWebRequest:true,bypassRls:true},()=>verifyCurrentMembership({pool,claims}));
+      membership=await storage.run({isWebRequest:true,bypassRls:true},()=>verifyCurrentMembership({pool,claims,allowUnlinkedEmployee}));
       if(!membership.allowed){
         const forbidden=['account_suspended','your_company_is_suspended'].includes(membership.reason);
         return res.status(forbidden?403:401).json({message:forbidden?'Account Suspended/Disabled':'Session permissions changed. Please sign in again.',error:membership.reason});
@@ -182,6 +183,10 @@ async function authenticateToken(req, res, next) {
     // ✅ Activate RLS tenant context immediately after auth so all downstream
     // DB queries run inside the correct company scope.
     setTenantContext(req, res, next);
+};
 }
 
-module.exports = { authenticateToken, isCompanySuspended };
+const authenticateToken = createAuthenticateToken();
+const authenticateOnboardingEmployee = createAuthenticateToken({ allowUnlinkedEmployee: true });
+
+module.exports = { authenticateToken, authenticateOnboardingEmployee, isCompanySuspended };

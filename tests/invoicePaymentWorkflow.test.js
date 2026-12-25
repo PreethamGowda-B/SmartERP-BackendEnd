@@ -16,6 +16,7 @@ function installClient({
   schemaMissing = false,
   afterInvoiceRead = null,
 } = {}) {
+  if(invoice && invoice.status===undefined)invoice.status='issued';
   const calls = [];
   let insertedCount = 0;
   let commitFailed = false;
@@ -478,4 +479,16 @@ test('INR 400 and 600 installments settle INR 1000 and replay does not change th
     const ledger = mock.calls.filter(({sql})=>sql.startsWith('INSERT INTO invoice_payments'));
     assert.equal(ledger.length,2);
   } finally { pool.connect=originalConnect; }
+});
+
+test('new payments cannot mutate draft, cancelled, disputed or already paid invoices',async()=>{
+ const restore=pool.connect;
+ try{
+  for(const status of ['draft','cancelled','disputed','paid','superseded']){
+   const fixture=installClient({invoice:{id:'invoice-1',company_id:'company-a',status,total_amount:'100.00',amount_paid:'0',amount_due:'100.00',job_id:null}});
+   pool.connect=async()=>fixture.client;
+   await assert.rejects(invoiceService.recordPayment({invoiceId:'invoice-1',companyId:'company-a',paymentMethod:'cash',amount:10}),error=>error.statusCode===409);
+   assert.equal(fixture.insertedCount,0);
+  }
+ }finally{pool.connect=restore}
 });

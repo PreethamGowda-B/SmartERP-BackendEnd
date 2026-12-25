@@ -88,7 +88,8 @@ test('SEC-03: customerAuthMiddleware supports JWT_SECRET_OLD rotation and enforc
   const src = readFile('middleware/customerAuthMiddleware.js');
   assert.match(src, /revoked_sid:/);
   assert.match(src, /customer_token_revoked:/);
-  assert.match(src, /isCompanySuspended/);
+  assert.match(src, /verifyCurrentMembership/);
+  assert.match(readFile("middleware/authCurrentMembership.js"), /company_suspended/);
 });
 
 // ── SEC-04: No hardcoded OAuth fallback secret ───────────────────────────────

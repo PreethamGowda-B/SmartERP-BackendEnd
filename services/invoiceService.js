@@ -13,6 +13,21 @@ const crypto = require('crypto');
 const auditService = require('./auditService');
 const pdfInvoiceService = require('./pdfInvoiceService');
 const { calculateInvoice, roundMoney } = require('./invoiceMath');
+// Translate persisted/API snake_case fields exactly once. Passing the API
+// object to the camelCase math helper previously ignored zero GST, extra
+// charges, discount and interstate selection.
+function calculateApiInvoice(invoiceData, lineItems, labourHours=0, labourRate=0) {
+  return calculateInvoice({
+    lineItems,labourHours,labourRate,
+    equipmentCharges:invoiceData.equipment_charges ?? 0,
+    transportCharges:invoiceData.transport_charges ?? 0,
+    additionalCharges:invoiceData.additional_charges ?? 0,
+    discountAmount:invoiceData.discount_amount ?? 0,
+    gstRate:invoiceData.gst_rate ?? 18,
+    isInterState:Boolean(invoiceData.is_inter_state)
+  });
+}
+
 
 async function allocateInvoiceNumber(client, companyId) {
   // Lock one tenant row so every invoice path serializes number allocation company-wide.
@@ -351,7 +366,7 @@ class InvoiceService {
             transport_charges: parseFloat(invRow.transport_charges || 0),
             additional_charges: parseFloat(invRow.additional_charges || 0),
             discount_amount: parseFloat(invRow.discount_amount || 0),
-            gst_rate: parseFloat(invRow.gst_rate || 18.0),
+            gst_rate: parseFloat(invRow.gst_rate ?? 18.0),
             is_inter_state: Boolean(invRow.is_inter_state),
             payment_terms: invRow.payment_terms || 'Due on receipt',
             customer_notes: invRow.customer_notes || 'Thank you for your business!',
@@ -475,7 +490,7 @@ class InvoiceService {
           transport_charges: parseFloat(existingInvoice.transport_charges || 0),
           additional_charges: parseFloat(existingInvoice.additional_charges || 0),
           discount_amount: parseFloat(existingInvoice.discount_amount || 0),
-          gst_rate: parseFloat(existingInvoice.gst_rate || 18.0),
+          gst_rate: parseFloat(existingInvoice.gst_rate ?? 18.0),
           is_inter_state: Boolean(existingInvoice.is_inter_state),
           payment_terms: existingInvoice.payment_terms || 'Net 15 Days',
           customer_notes: existingInvoice.customer_notes || 'Thank you for your business!',
@@ -663,7 +678,7 @@ class InvoiceService {
         const labourHours = Number(invoiceData.labour_hours || 0);
         const labourRate = Number(invoiceData.labour_rate || 0);
         const lineItems = invoiceData.lineItems || [];
-        const totals = calculateInvoice({ ...invoiceData, lineItems, labourHours, labourRate });
+        const totals = calculateApiInvoice(invoiceData,lineItems,labourHours,labourRate);
         assertProductionInvoiceLineQuantities(totals.lineItems, job);
         const labourCost = totals.labourCost;
         const materialsCost = totals.materialsCost;
@@ -783,7 +798,7 @@ class InvoiceService {
       const lineItems = invoiceData.lineItems || [];
       const labourHours = Number(invoiceData.labour_hours || 0);
       const labourRate = Number(invoiceData.labour_rate || 0);
-      const totals = calculateInvoice({ ...invoiceData, lineItems, labourHours, labourRate });
+      const totals = calculateApiInvoice(invoiceData,lineItems,labourHours,labourRate);
       assertProductionInvoiceLineQuantities(totals.lineItems, job);
       const processedLineItems = totals.lineItems;
       const labourCost = totals.labourCost;
@@ -1372,6 +1387,10 @@ class InvoiceService {
       }
 
       const invoice = invRes.rows[0];
+      if (!['issued','sent','viewed','partially_paid','overdue'].includes(String(invoice.status||'').toLowerCase())) {
+        const error=new Error('Only issued, collectible invoices can accept a new payment.');
+        error.statusCode=409;throw error;
+      }
       const currentAmountPaid = roundMoney(invoice.amount_paid || 0);
       const totalAmount = roundMoney(invoice.total_amount);
       const currentAmountDue = roundMoney(Math.max(0, totalAmount - currentAmountPaid));
@@ -1617,7 +1636,7 @@ class InvoiceService {
         throw new Error('At least one line item is required to generate an invoice');
       }
 
-      const totals = calculateInvoice({ ...invoiceData, lineItems: rawLineItems });
+      const totals = calculateApiInvoice(invoiceData,rawLineItems);
       const materialsCost = totals.materialsCost;
       const labourCost = totals.labourCost;
       const processedLineItems = totals.lineItems.map((item) => {
@@ -1644,8 +1663,7 @@ class InvoiceService {
 
       // 3. GST Calculation
       const isInterState = Boolean(invoiceData.is_inter_state);
-      const gstRateVal = parseFloat(invoiceData.gst_rate !== undefined ? invoiceData.gst_rate : 18.0);
-      const gstRateFrac = gstRateVal / 100.0;
+      const gstRateVal = totals.gstRate;
       const totalTax = totals.totalTax;
 
       let cgst = 0;

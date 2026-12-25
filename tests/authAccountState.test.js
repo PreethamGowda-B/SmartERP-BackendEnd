@@ -165,8 +165,9 @@ test('password login, refresh, and protected requests enforce persisted account 
 
 test('approved company suspension uses the same status field that authentication checks', () => {
   const executor = fs.readFileSync(path.join(__dirname, '..', 'utils', 'securityActionExecutor.js'), 'utf8');
-  const middleware = fs.readFileSync(path.join(__dirname, '..', 'middleware', 'authMiddleware.js'), 'utf8');
+  const middleware = fs.readFileSync(path.join(__dirname, '..', 'middleware', 'authCurrentMembership.js'), 'utf8');
   assert.match(executor, /UPDATE companies SET status = 'suspended'/);
   assert.doesNotMatch(executor, /companies SET is_suspended/);
-  assert.match(middleware, /SELECT status, COALESCE\(settings->>'is_suspended'/);
+  assert.match(middleware, /to_jsonb\(c\)->>'status'/);
+  assert.match(middleware, /to_jsonb\(c\)->'settings'->>'is_suspended'/);
 });

@@ -68,3 +68,6 @@ test('trailing slash notifications SSE cannot re-enable query-token authenticati
   });
   assert.equal(token, null);
 });
+test('shared staff endpoint prefers staff cookie over stale platform cookie',()=>{
+ assert.equal(selectRequestAuthToken({originalUrl:'/api/jobs',headers:{},cookies:{superadmin_access_token:'admin',user_access_token:'staff'}}),'staff');
+});

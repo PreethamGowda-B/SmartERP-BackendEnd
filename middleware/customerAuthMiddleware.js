@@ -6,8 +6,8 @@
  * Completely separate from authenticateToken (which handles owner/employee/hr).
  *
  * Token extraction order:
- *   1. customer_access_token HttpOnly cookie  (primary)
- *   2. Authorization: Bearer <token> header   (API client fallback)
+ *   1. Authorization: Bearer <token> header (explicit session)
+ *   2. customer_access_token HttpOnly cookie (fallback)
  *
  * NOTE: The ?token= query param fallback has been intentionally removed from
  * this shared middleware. SSE connections use their own authenticateSSE function
@@ -17,6 +17,7 @@
 const jwt = require('jsonwebtoken');
 const { storage } = require('./als');
 const { redisClient } = require('../utils/redis');
+const { normalizedClaims,verifyCurrentMembership }=require('./authCurrentMembership');
 
 function verifyCustomerToken(token) {
   const secrets = [process.env.JWT_SECRET, process.env.JWT_SECRET_OLD].filter(Boolean);
@@ -34,18 +35,11 @@ function verifyCustomerToken(token) {
 async function authenticateCustomer(req, res, next) {
   let token = null;
 
-  // 1. HttpOnly cookie (primary — set by login/refresh endpoints)
-  if (req.cookies && req.cookies.customer_access_token) {
-    token = req.cookies.customer_access_token;
-  }
-
-  // 2. Authorization: Bearer header (fallback for API clients / onboarding flow)
-  if (!token) {
-    const authHeader = req.headers['authorization'];
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.split(' ')[1];
-    }
-  }
+  // Explicit Bearer token identifies the intended portal session. A stale
+  // cookie must not override a different explicitly supplied credential.
+  const header=req.headers?.authorization;
+  if(header&&(!header.startsWith('Bearer ')||!header.slice(7)))return res.status(401).json({message:'Invalid authorization header.'});
+  token=header?header.slice(7):req.cookies?.customer_access_token||null;
 
   if (!token) {
     return res.status(401).json({ message: 'Not authenticated' });
@@ -67,8 +61,10 @@ async function authenticateCustomer(req, res, next) {
   // Normalize legacy claim spellings once at the auth boundary. Several older
   // customer tokens carry customerId/userId or company_id instead of id/companyId.
   // Downstream customer routes consistently consume id and companyId.
-  const customerId = payload.id || payload.customerId || payload.userId;
-  const companyId = payload.companyId || payload.company_id;
+  const claims=normalizedClaims(payload,true);
+  if(!claims)return res.status(401).json({message:"Invalid or outdated access token.",error:"invalid_access_claims"});
+  const customerId=claims.id;
+  const companyId=claims.companyId;
 
   // Check session revocation in Redis (immediate logout / revocation support)
   if (payload.sid && redisClient && redisClient.status === 'ready') {
@@ -100,40 +96,18 @@ async function authenticateCustomer(req, res, next) {
     } catch (_) {}
   }
 
-  // Check customer active status and company suspension state
-  if (customerId) {
-    try {
-      const { pool } = require('../db');
-      const { isCompanySuspended } = require('./authMiddleware');
-      const custRes = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
-        pool.query(
-          "SELECT COALESCE(NULLIF(to_jsonb(c)->>'is_active', ''), 'true') AS is_active, COALESCE(NULLIF(to_jsonb(c)->>'status', ''), 'active') AS status FROM customers c WHERE c.id::text = $1::text LIMIT 1",
-          [String(customerId)]
-        )
-      );
-      if (!custRes.rows.length) {
-        return res.status(401).json({ message: 'Session is no longer valid', error: 'customer_missing' });
-      }
-      const custRow = custRes.rows[0];
-      if (custRow.is_active === 'false' || custRow.status === 'suspended' || custRow.status === 'inactive') {
-        return res.status(403).json({ message: 'Account Suspended/Disabled', error: 'account_suspended' });
-      }
-      if (companyId) {
-        const suspended = await storage.run({ isWebRequest: true, bypassRls: true }, () => isCompanySuspended(companyId));
-        if (suspended) {
-          return res.status(403).json({
-            message: 'Account Suspended/Disabled',
-            error: 'your_company_is_suspended',
-          });
-        }
-      }
-    } catch (err) {
-      console.error('Customer account-state check failed:', err?.message || err?.code || 'CUSTOMER_STATE_UNAVAILABLE');
-      return res.status(503).json({ message: 'Unable to verify account status. Please retry.' });
+  try {
+    const {pool}=require('../db');
+    const membership=await storage.run({isWebRequest:true,bypassRls:true},()=>verifyCurrentMembership({pool,claims,customer:true}));
+    if(!membership.allowed){
+      const forbidden=['account_suspended','your_company_is_suspended'].includes(membership.reason);
+      return res.status(forbidden?403:401).json({message:forbidden?'Account Suspended/Disabled':'Session permissions changed. Please sign in again.',error:membership.reason});
     }
+    req.customer={...payload,id:membership.id,customerId:membership.id,userId:membership.id,companyId:membership.companyId,company_id:membership.companyId,role:'customer',email:membership.email||payload.email,sid:payload.sid||null};
+  }catch(err){
+    console.error('Current customer membership check failed:',err?.code||err?.name);
+    return res.status(503).json({message:'Unable to verify account membership. Please retry.'});
   }
-
-  req.customer = { ...payload, id: customerId, companyId, sid: payload.sid || null };
 
   // Record legitimate authenticated activity for rolling 7-day session window
   try {

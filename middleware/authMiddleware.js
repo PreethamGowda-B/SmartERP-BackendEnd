@@ -4,22 +4,14 @@ const { setTenantContext } = require("./tenantContext");
 const { getRequestPath, isSuperAdminRoute, selectRequestAuthToken } = require("./requestAuthToken");
 const { storage } = require('./als');
 const { verifyAccessAccountState } = require('./authAccountState');
+const { normalizedClaims,verifyCurrentMembership }=require('./authCurrentMembership');
 const { createCompanySuspensionChecker } = require('./companySuspensionState');
 
 const isCompanySuspended = createCompanySuspensionChecker(async (companyId) => {
   const { pool } = require("../db");
-  const raw = String(companyId || '').trim();
-  const isNumeric = /^[0-9]+$/.test(raw);
-  if (isNumeric) {
-    return pool.query(
-      "SELECT status, COALESCE(settings->>'is_suspended', 'false') as is_susp FROM companies WHERE id = $1 OR company_id = $2 LIMIT 1",
-      [parseInt(raw, 10), raw]
-    );
-  }
-  return pool.query(
-    "SELECT status, COALESCE(settings->>'is_suspended', 'false') as is_susp FROM companies WHERE company_id = $1 LIMIT 1",
-    [raw]
-  );
+  // Match the canonical company primary key, including UUID and legacy integer IDs.
+  return pool.query("SELECT COALESCE(to_jsonb(c)->>'status','active') AS status, COALESCE(to_jsonb(c)->'settings'->>'is_suspended','false') AS is_susp FROM companies c WHERE c.id::text=$1 LIMIT 1",[String(companyId)]);
+
 });
 
 // Invalidate local company suspension cache when Redis broadcast arrives
@@ -112,27 +104,10 @@ async function authenticateToken(req, res, next) {
       return res.status(403).json({ message: "Access denied: Customer tokens cannot access staff endpoints" });
     }
     
-    // Ensure companyId is present (fallback to DB lookup if missing from older token)
-    let companyId = payload.companyId || payload.company_id;
-    if (!companyId && payload.role !== 'super_admin' && (payload.id || payload.userId)) {
-      try {
-        const { pool } = require("../db");
-        const userDb = await storage.run({ isWebRequest: true, bypassRls: true }, () =>
-          pool.query("SELECT company_id FROM users WHERE id = $1", [payload.id || payload.userId])
-        );
-        if (userDb.rows.length > 0 && userDb.rows[0].company_id) {
-          companyId = userDb.rows[0].company_id;
-          payload.companyId = companyId;
-          payload.company_id = companyId;
-        }
-      } catch (_) {}
-    }
-
-    // Every valid staff JWT is checked against the current account state. This
-    // makes Super Admin deactivation and approved staff suspension effective
-    // before an access token expires. The trusted lookup explicitly opts into
-    // the repository's auth-route RLS bypass for this single user-id query.
-    const userId = payload.id || payload.userId;
+    const claims=normalizedClaims(payload);
+    if(!claims)return res.status(401).json({message:'Invalid or outdated access token. Please sign in again.',error:'invalid_access_claims'});
+    const userId=claims.id;
+    let membership;
     if (payload.sid && redisClient && redisClient.status === 'ready') {
       try {
         const sidRevoked = await redisClient.get(`revoked_sid:${payload.sid}`);
@@ -165,49 +140,28 @@ async function authenticateToken(req, res, next) {
       return res.status(503).json({ message: 'Unable to verify account status. Please retry.' });
     }
 
-    // Check authoritative company status each request; simultaneous requests
-    // share only the in-flight query, never a completed status value.
-    if (payload.role !== 'super_admin' && companyId) {
-      try {
-        const suspended = await storage.run(
-          { isWebRequest: true, bypassRls: true },
-          () => isCompanySuspended(companyId)
-        );
-        if (suspended) {
-          console.warn(`🛑 Blocked access for suspended company: ${companyId} (User: ${payload.email})`);
-          emitSecurityEvent({
-            companyId: String(companyId),
-            userId: payload.id || payload.userId,
-            eventType: SECURITY_EVENT_TYPES.AUTH_COMPANY_SUSPENDED,
-            severity: 'medium',
-            ipAddress: req.ip || req.headers['x-forwarded-for'],
-            userAgent: req.headers['user-agent'],
-            endpoint: requestPath,
-            httpMethod: req.method,
-            statusCode: 403,
-            metadata: {
-              email: payload.email,
-            }
-          });
-          return res.status(403).json({ 
-            message: "Account Suspended/Disabled", 
-            error: "your_company_is_suspended",
-            details: "Your account is suspended/disabled because of some unusual activities found in your account. Please contact our customer care to reactivate account. Customer care email: prozyncinnovations@gmail.com"
-          });
-        }
-      } catch (e) {
-        console.error("Error checking suspension status:", e?.message || e?.code || 'COMPANY_STATUS_UNAVAILABLE');
-        return res.status(503).json({ message: 'Unable to verify company status. Please retry.' });
+    // Revalidate persisted role, tenant, activity and the current company in a
+    // single lookup. Redis active-state cache is never sufficient authorization.
+    try {
+      const {pool}=require('../db');
+      membership=await storage.run({isWebRequest:true,bypassRls:true},()=>verifyCurrentMembership({pool,claims}));
+      if(!membership.allowed){
+        const forbidden=['account_suspended','your_company_is_suspended'].includes(membership.reason);
+        return res.status(forbidden?403:401).json({message:forbidden?'Account Suspended/Disabled':'Session permissions changed. Please sign in again.',error:membership.reason});
       }
+    }catch(error){
+      console.error('Current staff membership check failed:',error?.code||error?.name);
+      return res.status(503).json({message:'Unable to verify account membership. Please retry.'});
     }
 
     req.user = {
       ...payload,
-      id: payload.id || payload.userId,
-      userId: payload.id || payload.userId,
-      companyId: companyId,
-      company_id: companyId,
-      role: (payload.role || 'employee').toLowerCase(),
+      id: membership.id,
+      userId: membership.id,
+      companyId: membership.companyId,
+      company_id: membership.companyId,
+      role: membership.role,
+      email: membership.email || payload.email,
       sid: payload.sid || null,
     };
 

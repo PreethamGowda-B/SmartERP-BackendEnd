@@ -80,7 +80,11 @@ async function writeFieldProgress(client, job, actor, progress) {
   const completed = progress === 100;
   const next = completed ? 'completed' : 'in_progress';
   const result = await client.query(
-    "UPDATE jobs SET progress=$1,status=$2,state=$2,completed_at=CASE WHEN $1=100 THEN NOW() ELSE NULL END,completed_by=CASE WHEN $1=100 THEN $3 ELSE NULL END,employee_status=CASE WHEN $1=100 THEN 'completed' ELSE employee_status END,current_worker_id=$3 WHERE id::text=$4 AND company_id::text=$5 RETURNING *",
+    // Direct assignment lets PostgreSQL infer the persisted worker ID type.
+    // CASE with an untyped parameter inferred TEXT on production UUID columns.
+    completed
+      ? "UPDATE jobs SET progress=$1,status=$2,state=$2,completed_at=NOW(),completed_by=$3,employee_status='completed',current_worker_id=$3 WHERE id::text=$4 AND company_id::text=$5 RETURNING *"
+      : "UPDATE jobs SET progress=$1,status=$2,state=$2,completed_at=NULL,completed_by=NULL,current_worker_id=$3 WHERE id::text=$4 AND company_id::text=$5 RETURNING *",
     [progress, next, a.id, String(job.id), a.companyId]
   );
   if (!result.rows.length) throw new CloseoutError(409, 'Job changed during completion. Refresh and retry.', 'JOB_STATE_CONFLICT');

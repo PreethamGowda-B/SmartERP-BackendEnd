@@ -45,7 +45,8 @@ function selectRequestAuthToken(req) {
     return cookies.user_access_token || cookies.access_token || null;
   }
 
-  return cookies.superadmin_access_token || cookies.user_access_token || cookies.access_token || null;
+  // On shared routes, a staff cookie takes priority over a stale admin cookie.
+  return cookies.user_access_token || cookies.access_token || cookies.superadmin_access_token || null;
 }
 
 module.exports = { getRequestPath, isSuperAdminRoute, isRoleScopedAIRoute, isNotificationsSseRoute, selectRequestAuthToken };

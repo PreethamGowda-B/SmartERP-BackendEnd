@@ -197,8 +197,16 @@ function attachTransactionScopedRls(client, context) {
     }
     if (control === 'COMMIT' || control === 'END') {
       if (!state.inTransaction) return rawQuery(text, values);
-      try { return await rawQuery(text, values); }
-      finally { state.inTransaction = false; }
+      try {
+        const result=await rawQuery(text,values);
+        // PostgreSQL returns a successful command tagged ROLLBACK if a
+        // caller swallowed an earlier SQL error in this transaction.
+        if(result?.command==='ROLLBACK'){
+          const error=new Error('Database transaction was aborted before commit.');
+          error.code='TRANSACTION_ABORTED';throw error;
+        }
+        return result;
+      } finally { state.inTransaction = false; }
     }
     if (control === 'ROLLBACK' || control === 'ABORT') {
       if (!state.inTransaction) return rawQuery(text, values);

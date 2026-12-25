@@ -1,7 +1,8 @@
 const { pool } = require('../db');
 const logger = require('./logger');
 const { redisClient } = require('./redis');
-const { sendPushNotification } = require('../services/firebaseService');
+const { storage } = require('../middleware/als');
+const { deliverPersistedPush } = require('../services/persistedNotificationPush');
 const { isInternalNotificationRole, isCustomerNotificationTypeAllowed } = require('./notificationAudience');
 const { deliverUserEvent, notificationRecipientIdempotencyKey } = require('./notificationDelivery');
 
@@ -29,7 +30,7 @@ async function createNotification(arg1, arg2, arg3, arg4, arg5) {
         };
     }
 
-    let { user_id, company_id, type, title, message, priority = 'normal', data = {}, idempotency_key = null, actor_id = null } = opts;
+    let { user_id, company_id, type, title, message, priority = 'normal', data = {}, idempotency_key = null, actor_id = null, in_app_push_only = false } = opts;
 
     if (!user_id) {
         console.warn('⚠️ createNotification called without user_id');
@@ -39,11 +40,11 @@ async function createNotification(arg1, arg2, arg3, arg4, arg5) {
     // Staff notification rows and their SSE/push payloads are internal-only.
     // Reject customer recipients before any persistence or fan-out.
     const recipientResult = await pool.query(
-        'SELECT id, role, company_id FROM users WHERE id::text = $1::text LIMIT 1',
+        'SELECT id, role, company_id, is_active FROM users WHERE id::text = $1::text LIMIT 1',
         [String(user_id)]
     );
     const recipient = recipientResult.rows[0];
-    if (!recipient || !isInternalNotificationRole(recipient.role)) {
+    if (!recipient || recipient.is_active === false || !isInternalNotificationRole(recipient.role)) {
         throw new Error(`Refusing staff notification for non-internal recipient ${user_id}`);
     }
     if (company_id != null && String(recipient.company_id ?? '') !== String(company_id)) {
@@ -104,52 +105,12 @@ async function createNotification(arg1, arg2, arg3, arg4, arg5) {
         const notification = result.rows[0];
         logger.business("NOTIFICATION_SENT", { notificationId: notification.id, userId: user_id, companyId: company_id, type, priority });
 
-        // 1. Instant Real-time Web UI Delivery via SSE (<1ms in-process, instant Redis pubsub)
-        broadcastToUser(user_id, {
-            type: 'notification',
-            data: notification
-        });
+        // Same persisted event drives the in-app feed and browser/device push.
+        publishPersistedNotifications([notification]);
 
-        // 2. Background Processing for Push & External Channels (Non-blocking)
-        setImmediate(async () => {
-            // Push Notification (Mobile/FCM)
-            try {
-                const deviceResult = await pool.query(
-                    'SELECT fcm_token FROM user_devices WHERE user_id = $1',
-                    [user_id]
-                );
-                const tokens = deviceResult.rows.map(r => r.fcm_token);
-
-                if (tokens.length > 0) {
-                    let finalUrl = data?.url;
-                    if (!finalUrl) {
-                        if (type.startsWith('job')) finalUrl = '/notifications';
-                        else if (type.startsWith('attendance')) finalUrl = '/attendance';
-                        else if (type.startsWith('material_request')) finalUrl = '/inventory';
-                        else if (type.startsWith('payroll')) finalUrl = '/payroll';
-                        else finalUrl = '/notifications';
-                    }
-
-                    const pushData = {
-                        type,
-                        notificationId: notification.id.toString(),
-                        url: finalUrl,
-                        ...data
-                    };
-
-                    const { sendMulticastPush } = require('../services/firebaseService');
-                    const pushResult = await sendMulticastPush(tokens, title, message, pushData);
-                    if (pushResult?.failedTokens?.length) {
-                        await pool.query(
-                            'DELETE FROM user_devices WHERE user_id = $1 AND fcm_token = ANY($2::text[])',
-                            [user_id, pushResult.failedTokens]
-                        ).catch(() => {});
-                    }
-                }
-            } catch (pushErr) {
-                console.error('❌ Multi-device push failed:', pushErr.message);
-            }
-
+        // Existing explicitly configured external integrations keep their behavior;
+        // operational reminders and sensitive payroll updates opt out.
+        if (!in_app_push_only) setImmediate(async () => {
             // WhatsApp Notification Channel
             try {
                 const { isWhatsAppConfigured, sendWhatsAppTemplateMessage } = require('../services/whatsappService');
@@ -305,7 +266,7 @@ async function createNotificationForCompany({ company_id, type, title, message, 
             return { success: true, count: 0 };
         }
         // 1. Fetch all target employee IDs
-        let query = "SELECT id FROM users WHERE role = 'employee' AND company_id::text = $1::text";
+        let query = "SELECT id FROM users WHERE role = 'employee' AND company_id::text = $1::text AND is_active = TRUE";
         let params = [String(company_id)];
         if (exclude_user_id) {
             query += ` AND id::text != $${params.length + 1}::text`;
@@ -335,14 +296,12 @@ async function createNotificationForCompany({ company_id, type, title, message, 
             `INSERT INTO notifications (user_id, company_id, type, title, message, priority, data${idempotency_key ? ', idempotency_key' : ''}, created_at)
              VALUES ${rowValues.join(', ')}
              ${idempotency_key ? 'ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING' : ''}
-             RETURNING id, user_id, type, title, message, priority, data, created_at`,
+             RETURNING *`,
             bulkValues
         );
 
         // 3. Broadcast each inserted notification via Redis SSE (non-blocking)
-        insertResult.rows.forEach(notification => {
-            broadcastToUser(notification.user_id, { type: 'notification', data: notification });
-        });
+        publishPersistedNotifications(insertResult.rows);
 
         return { success: true, count: insertResult.rows.length };
     } catch (err) {
@@ -361,7 +320,7 @@ async function createNotificationForOwners({ company_id, type, title, message, p
             return { success: true, count: 0 };
         }
         // 1. Fetch all target owner/admin IDs
-        let query = "SELECT id FROM users WHERE role IN ('owner', 'admin') AND company_id::text = $1::text";
+        let query = "SELECT id FROM users WHERE role IN ('owner', 'admin') AND company_id::text = $1::text AND is_active = TRUE";
         let params = [String(company_id)];
         if (exclude_user_id) {
             query += ` AND id::text != $${params.length + 1}::text`;
@@ -391,14 +350,12 @@ async function createNotificationForOwners({ company_id, type, title, message, p
             `INSERT INTO notifications (user_id, company_id, type, title, message, priority, data${idempotency_key ? ', idempotency_key' : ''}, created_at)
              VALUES ${rowValues.join(', ')}
              ${idempotency_key ? 'ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING' : ''}
-             RETURNING id, user_id, type, title, message, priority, data, created_at`,
+             RETURNING *`,
             bulkValues
         );
 
         // 3. Broadcast each notification via Redis SSE (non-blocking)
-        insertResult.rows.forEach(notification => {
-            broadcastToUser(notification.user_id, { type: 'notification', data: notification });
-        });
+        publishPersistedNotifications(insertResult.rows);
 
         return { success: true, count: insertResult.rows.length };
     } catch (err) {
@@ -407,7 +364,30 @@ async function createNotificationForOwners({ company_id, type, title, message, p
     }
 }
 
+// Fan out only newly inserted rows. Redis/SSE stays immediate; device lookup
+// and delivery is bounded and off the request path. There is no WhatsApp or
+// email side effect from this bulk delivery path.
+function publishPersistedNotifications(rows) {
+    if (!Array.isArray(rows) || !rows.length) return;
+    for (const notification of rows) {
+        broadcastToUser(notification.user_id, {type:'notification',data:notification});
+    }
+    setImmediate(async () => {
+        try {
+            const { sendMulticastPush } = require('../services/firebaseService');
+            for (let i=0;i<rows.length;i+=100) {
+                const result=await deliverPersistedPush(rows.slice(i,i+100).map(n=>n.id),{
+                    queryable:pool,runInternal:fn=>storage.run({isWebRequest:false,bypassRls:true,role:'system'},fn),
+                    send:sendMulticastPush,
+                });
+                if (result.failed) logger.warn('Some notification push attempts failed',{count:result.failed});
+            }
+        } catch (error) {logger.warn('Persisted notification push unavailable',{error:error.message});}
+    });
+}
+
 module.exports = {
+    publishPersistedNotifications,
     createNotification,
     createCustomerPortalNotification,
     createNotificationForCompany,

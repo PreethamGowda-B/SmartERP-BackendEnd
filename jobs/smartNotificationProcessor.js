@@ -1,31 +1,31 @@
 const cron = require('node-cron');
-const NotificationRoutingService = require('../services/notificationRoutingService');
+const { pool } = require('../db');
+const { storage } = require('../middleware/als');
+const { publishPersistedNotifications } = require('../utils/notificationHelpers');
+const { runOperationalReminders } = require('../services/operationalReminderService');
 const { runWithPostgresAdvisoryLock } = require('../utils/scheduledTaskLock');
+const logger = require('../utils/logger');
 let notificationTask = null;
 
-function startSmartNotificationProcessor() {
-  if (notificationTask) return;
-  console.log("⏰ Starting Scheduled Smart Notification Processor...");
-
-  // Runs Monday through Saturday at 10:00 AM IST (04:30 UTC)
-  // Sends a single, idempotent attendance reminder strictly to employees who have not marked attendance.
-  // NEVER sends reminders or fake tips/pokes to owners.
-  notificationTask = cron.schedule('30 4 * * 1-6', async () => {
-    await runWithPostgresAdvisoryLock('daily-smart-notifications', async () => {
-      try {
-        console.log("🔔 [SmartNotificationProcessor] Running morning employee attendance check...");
-        await NotificationRoutingService.dispatchDailyAttendanceReminders();
-      } catch (err) {
-        console.error("❌ Smart Notification CRON Error:", err.message);
-        throw err;
-      }
-    });
+async function runReminderPass(now = null) {
+  return storage.run({isWebRequest:false,bypassRls:true,role:'system'},async()=>{
+    const result = await runOperationalReminders({queryable:pool,publish:publishPersistedNotifications,now,
+      onError:(error,companyId)=>logger.warn('Operational reminder company check failed',{companyId,error:error.message})});
+    if(result.attendance || result.jobs || result.failedCompanies) logger.info('Operational reminder pass',result);
+    return result;
   });
 }
-
-function stopSmartNotificationProcessor() {
-  notificationTask?.stop();
-  notificationTask = null;
+function startSmartNotificationProcessor() {
+  if(notificationTask) return;
+  const tick=()=>void runWithPostgresAdvisoryLock('daily-smart-notifications',()=>runReminderPass());
+  // Check each company's configured policy, every five minutes; windows ensure
+  // a late reminder never fires after its actual deadline. Mon-Sat matches the
+  // existing business calendar; approved leave is excluded in the SQL.
+  notificationTask=cron.schedule('*/5 * * * 1-6',tick,{timezone:'Asia/Kolkata'});
+  tick(); // recover restart only within the real reminder window
 }
-
-module.exports = { startSmartNotificationProcessor, stopSmartNotificationProcessor };
+function stopSmartNotificationProcessor(){
+  notificationTask?.stop();
+  notificationTask=null;
+}
+module.exports={startSmartNotificationProcessor,stopSmartNotificationProcessor,runReminderPass};

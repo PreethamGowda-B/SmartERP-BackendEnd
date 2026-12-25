@@ -95,13 +95,10 @@ async function sendPushNotification(token, title, body, data = {}) {
                 body,
                 icon: '/icon.png',
                 badge: '/icon.png',
-                tag: 'smarterp-notification',
-                renotify: true,
-                requireInteraction: true,
+                tag: data.notificationId ? 'smarterp-'+String(data.notificationId) : 'smarterp-notification',
+                renotify: false,
+                requireInteraction: false,
                 vibrate: [200, 100, 200]
-            },
-            fcm_options: {
-                link: data?.url || '/'
             }
         },
         apns: {
@@ -153,12 +150,9 @@ async function sendMulticastPush(tokens, title, body, data = {}) {
                 body,
                 icon: '/icon.png',
                 badge: '/icon.png',
-                tag: 'smarterp-notification',
-                renotify: true,
-                requireInteraction: true
-            },
-            fcm_options: {
-                link: data?.url || '/'
+                tag: data.notificationId ? 'smarterp-'+String(data.notificationId) : 'smarterp-notification',
+                renotify: false,
+                requireInteraction: false
             }
         },
         apns: {
@@ -197,7 +191,7 @@ async function sendMulticastPush(tokens, title, body, data = {}) {
             totalFailure += response.failureCount || 0;
             if (response.failureCount > 0) {
                 response.responses.forEach((resp, idx) => {
-                    if (!resp.success) {
+                    if (!resp.success && ['messaging/registration-token-not-registered','messaging/invalid-registration-token'].includes(resp.error?.code)) {
                         failedTokens.push(batchTokens[idx]);
                     }
                 });
@@ -213,4 +207,5 @@ async function sendMulticastPush(tokens, title, body, data = {}) {
     }
 }
 
-module.exports = { sendPushNotification, sendMulticastPush, admin };
+function isFirebasePushConfigured(){return firebaseInitialized}
+module.exports = { sendPushNotification, sendMulticastPush, isFirebasePushConfigured, admin };

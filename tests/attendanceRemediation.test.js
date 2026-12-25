@@ -30,7 +30,7 @@ test('attendance report and listed readers include row-company predicates', () =
     ['routes', 'payroll.js', /company_id::text = \$2::text/],
     ['routes', 'attendance.js', /u\.company_id::text = a\.company_id::text/],
     ['services', 'aiDataService.js', /a\.company_id::text = u\.company_id::text/],
-    ['services', 'notificationRoutingService.js', /a\.company_id::text = u\.company_id::text/],
+    ['services', 'operationalReminderService.js', /a\.company_id::text = u\.company_id::text/],
   ];
   for (const [dir, file, pattern] of required) assert.match(source(dir, file), pattern, `${dir}/${file} must scope attendance to the employee company`);
 });
@@ -107,7 +107,7 @@ test('delayed automatic clock-out retries at the stored 19:00 cutoff and is idem
   assert.equal(clockOutWrites, 1);
   assert.equal(row.check_out_time.getTime(), ist('2026-10-18', '19:00').getTime());
   assert.equal(AttendancePolicy.automaticClockOutFor('2026-10-18', ist('2026-10-18', '19:00')).due, true);
-  assert.match(source('jobs', 'dailyAttendanceProcessor.js'), /cron\.schedule\('\* \* \* \* \*'/);
+  assert.match(source('jobs', 'dailyAttendanceProcessor.js'), /cron\.schedule\('\*\/5 \* \* \* \*'/);
 });
 
 test('biometric webhook is opt-in and replay/signature helpers reject replay', async () => {

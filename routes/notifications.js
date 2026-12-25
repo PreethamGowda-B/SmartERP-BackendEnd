@@ -50,7 +50,7 @@ async function requireInternalNotificationPrincipal(req, res, next) {
 
     // Check cache first to avoid redundant 5-round-trip DB query per request
     const cached = principalCache.get(claimedId);
-    if (cached && (Date.now() - cached.cachedAt < PRINCIPAL_CACHE_TTL_MS)) {
+    if (cached && (Date.now() - cached.cachedAt < PRINCIPAL_CACHE_TTL_MS) && cached.principal?.role === req.user.role && String(cached.principal?.company_id ?? "") === String(req.user.companyId ?? req.user.company_id ?? "")) {
       const principal = cached.principal;
       if (!principal || !INTERNAL_ROLES.has(String(principal.role || '').toLowerCase())) {
         return res.status(403).json({ message: 'Internal account required' });
@@ -410,29 +410,39 @@ router.patch('/:id/read', authenticateToken, requireInternalNotificationPrincipa
 
 // ─── POST /api/notifications/devices ────────────────────────────────────────
 // Register/Update a device token for the current user
+function validDeviceToken(token) {
+  return typeof token === 'string' && token.length >= 20 && token.length <= 4096 && !/\s/.test(token);
+}
 router.post('/devices', authenticateToken, requireInternalNotificationPrincipal, async (req, res) => {
   try {
     const userId = notificationScope(req).id;
-    const { fcmToken, deviceType } = req.body;
-
-    if (!fcmToken) {
-      return res.status(400).json({ message: 'Token is required' });
-    }
-
-    // Upsert the token
-    await pool.query(
-      `INSERT INTO user_devices (user_id, fcm_token, device_type, last_seen)
-       VALUES ($1, $2, $3, NOW())
-       ON CONFLICT (fcm_token) 
-       DO UPDATE SET user_id = $1, device_type = $3, last_seen = NOW()`,
-      [userId, fcmToken, deviceType || 'unknown']
-    );
-
-    res.json({ ok: true, message: 'Device registered successfully' });
-  } catch (err) {
-    console.error('❌ Error registering device:', err);
-    res.status(500).json({ message: 'Server error registering device' });
+    const { fcmToken, deviceType } = req.body || {};
+    if (!validDeviceToken(fcmToken)) return res.status(400).json({message:'Valid device token required'});
+    const type = deviceType || 'unknown';
+    if (!['web','android','ios','mobile_android','mobile_ios','unknown'].includes(type)) return res.status(400).json({message:'Invalid device type'});
+    const result = await pool.query(
+      `INSERT INTO user_devices (user_id,fcm_token,device_type,last_seen)
+       VALUES ($1,$2,$3,NOW())
+       ON CONFLICT (fcm_token) DO UPDATE SET device_type=EXCLUDED.device_type,last_seen=NOW()
+       WHERE user_devices.user_id=EXCLUDED.user_id RETURNING id`,
+      [userId,fcmToken,type]);
+    if(!result.rows.length)return res.status(409).json({message:'This browser registration belongs to another account. Sign out or reset browser notifications.'});
+    const {isFirebasePushConfigured}=require("../services/firebaseService");
+    return res.json({ok:true,pushConfigured:isFirebasePushConfigured()});
+  }catch(error){
+    // Do not leak registration ownership or token information.
+    if(error.code==='42501'||error.code==='23505')return res.status(409).json({message:'Browser registration could not be bound. Reset browser notifications and retry.'});
+    console.error('Error registering notification device:',error.message);
+    return res.status(500).json({message:'Unable to register notification device'});
   }
+});
+router.delete('/devices', authenticateToken, requireInternalNotificationPrincipal, async(req,res)=>{
+  const userId=notificationScope(req).id,token=req.body?.fcmToken;
+  if(!validDeviceToken(token))return res.status(400).json({message:'Valid device token required'});
+  try{
+    await pool.query('DELETE FROM user_devices WHERE user_id::text=$1::text AND fcm_token=$2',[userId,token]);
+    return res.json({ok:true});
+  }catch(error){console.error('Device revocation failed:',error.message);return res.status(500).json({message:'Unable to revoke notification device'});}
 });
 
 router.principalCache = principalCache;

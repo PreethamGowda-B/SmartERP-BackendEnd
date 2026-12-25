@@ -175,7 +175,7 @@ test('4. Verify BullMQ queue functions handle idempotency keys and fallback safe
 
   // Mock pool query & connect to avoid remote WAN database calls in unit test
   const mockQuery = async (sql, params) => {
-    if (sql && sql.includes('SELECT id, role, company_id FROM users')) {
+    if (sql && sql.includes('SELECT id, role, company_id, is_active FROM users')) {
       return { rows: [{ id: '11111111-1111-1111-1111-111111111111', role: 'employee', company_id: 'company_1' }] };
     }
     if (sql && sql.includes('SELECT id FROM users WHERE role')) {
@@ -187,7 +187,7 @@ test('4. Verify BullMQ queue functions handle idempotency keys and fallback safe
     if (sql && sql.includes('INSERT INTO job_audit_logs')) {
       return { rows: [{ id: 1 }] };
     }
-    if (sql && sql.includes('SELECT fcm_token FROM user_devices')) {
+    if (sql && sql.includes('FROM notifications n')) {
       return { rows: [] };
     }
     return { rows: [] };

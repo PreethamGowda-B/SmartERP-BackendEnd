@@ -134,7 +134,7 @@ router.post('/', authenticateToken, loadPlan, checkPlanLimit('job'), [
             title: 'New Job Available',
             message: `A new job is available for everyone: ${title}`,
             priority: job.priority || 'medium',
-            data: { job_id: createdJob.id, job_title: title },
+            data: { job_id: createdJob.id, job_title: title, url: '/employee/jobs' },
             exclude_user_id: req.user.id
           });
         } else if (assignedTo) {
@@ -146,7 +146,7 @@ router.post('/', authenticateToken, loadPlan, checkPlanLimit('job'), [
             title: 'New Job Assigned',
             message: `You have been assigned a new job: ${title}`,
             priority: job.priority || 'medium',
-            data: { job_id: createdJob.id, job_title: title, url: '/employee/notifications' }
+            data: { job_id: createdJob.id, job_title: title, url: '/employee/jobs' }
           });
           // 📧 Email: Notify assigned employee asynchronously
           try {
@@ -585,7 +585,7 @@ const handleJobAccept = async (req, res) => {
           title: 'Job Accepted',
           message: `${employeeName} accepted the job: ${acceptedJob.title}`,
           priority: 'medium',
-          data: { job_id: acceptedJob.id, employee_id: req.user.id, url: '/owner/notifications' }
+          data: { job_id: acceptedJob.id, employee_id: req.user.id, url: '/owner/jobs/' + acceptedJob.id }
         });
       } catch (notificationErr) {
         console.error('❌ Failed to send job acceptance notification:', notificationErr.message);
@@ -779,7 +779,7 @@ const handleJobAccept = async (req, res) => {
               title: 'Job Completed',
               message: `${employeeName} completed the job: ${updatedJob.title}`,
               priority: 'medium',
-              data: { job_id: updatedJob.id, employee_id: req.user.id, url: '/owner/notifications' }
+              data: { job_id: updatedJob.id, employee_id: req.user.id, url: '/owner/jobs/' + updatedJob.id }
             });
 
             if (updatedJob.customer_id) {

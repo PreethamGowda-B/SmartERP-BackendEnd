@@ -83,3 +83,12 @@ test('company bulk notifications require one exact tenant and never select a glo
   assert.match(source, /role IN \('owner', 'admin'\) AND company_id::text = \$1::text/);
   assert.doesNotMatch(source, /company_id::text = '1' OR company_id::text = '0' OR company_id IS NULL/);
 });
+
+
+test('device registration is account-bound and logout revocation is recipient-scoped',()=>{
+ const source=fs.readFileSync(path.join(__dirname,'../routes/notifications.js'),'utf8');
+ assert.match(source,/WHERE user_devices.user_id=EXCLUDED.user_id RETURNING id/);
+ assert.match(source,/router.delete\('\/devices', authenticateToken, requireInternalNotificationPrincipal/);
+ assert.match(source,/DELETE FROM user_devices WHERE user_id::text=\$1::text AND fcm_token=\$2/);
+ assert.match(source,/pushConfigured:isFirebasePushConfigured\(\)/);
+});

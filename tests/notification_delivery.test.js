@@ -47,8 +47,9 @@ test('logical event idempotency is stable per recipient and distinct across reci
 
 test('site-proof notification is keyed by the persisted proof event, never its message text', () => {
   const source = fs.readFileSync(path.join(__dirname, '../routes/proofOfWork.js'), 'utf8');
-  assert.match(source, /idempotency_key: `proof_of_work:\$\{effectiveCompanyId\}:\$\{savedProof\.id\}`/);
-  assert.match(source, /if \(!inserted\) \{\s*return res\.status\(200\)/);
+  assert.match(source, /idempotency_key: 'proof_of_work:' \+ actor\.companyId \+ ':' \+ outcome\.proof\.id/);
+  assert.match(source, /if \(!outcome\.replayed\) \{/);
+  assert.match(source, /res\.status\(outcome\.replayed \? 200 : 201\)/);
 });
 
 test('bulk recipient notification writes use a recipient-specific stable key and database conflict handling', () => {

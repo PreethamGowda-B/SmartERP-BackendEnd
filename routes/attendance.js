@@ -184,7 +184,7 @@ router.post('/clock-in', authenticateToken, async (req, res) => {
             title: 'Half Day Recorded',
             message: `You clocked in at ${formatPolicyTime(clockInTime, policy.timezone)} — recorded as Half Day.`,
             priority: 'medium',
-            data: { attendance_id: record.id, url: '/employee/attendance' }
+            data: { attendance_id: record.id, url: '/employee/time-tracking' }
           });
         } catch (notifErr) {
           console.error('❌ Failed to send half-day notification:', notifErr);
@@ -198,7 +198,7 @@ router.post('/clock-in', authenticateToken, async (req, res) => {
             title: 'Late Clock-In',
             message: `You clocked in late at ${formatPolicyTime(clockInTime, policy.timezone)}.`,
             priority: 'low',
-            data: { attendance_id: record.id, url: '/employee/attendance' }
+            data: { attendance_id: record.id, url: '/employee/time-tracking' }
           });
         } catch (notifErr) {
           console.error('❌ Failed to send late notification:', notifErr);
@@ -729,7 +729,7 @@ router.patch('/corrections/:id/approve', authenticateToken, async (req, res) => 
         title: 'Attendance Correction Approved',
         message: 'Your attendance correction request has been approved',
         priority: 'medium',
-        data: { correction_id: id, url: '/employee/attendance' }
+        data: { correction_id: id, url: '/employee/time-tracking' }
       });
     } catch (notifErr) {
       console.error('❌ Failed to send approval notification:', notifErr);
@@ -796,7 +796,7 @@ router.patch('/corrections/:id/reject', authenticateToken, async (req, res) => {
         title: 'Attendance Correction Rejected',
         message: rejection_reason || 'Your attendance correction request has been rejected',
         priority: 'low',
-        data: { correction_id: id, url: '/employee/attendance' }
+        data: { correction_id: id, url: '/employee/time-tracking' }
       });
     } catch (notifErr) {
       console.error('❌ Failed to send rejection notification:', notifErr);
@@ -1054,7 +1054,7 @@ router.post('/biometric/webhook', async (req, res) => {
 
     // Verify employee exists and belongs to the same company as the device
     const employee = await pool.query(
-      "SELECT id, company_id FROM users WHERE id = $1 AND role = 'employee'",
+      "SELECT id, company_id, name FROM users WHERE id = $1 AND role = 'employee' AND is_active = TRUE",
       [employee_id]
     );
 
@@ -1086,7 +1086,18 @@ router.post('/biometric/webhook', async (req, res) => {
         if (existing.rows.length === 1) return (await client.query("UPDATE attendance SET check_in_time = $1, is_late = $2, status = $3, clock_in_method = 'biometric', biometric_device_id = $4, updated_at = NOW() WHERE id = $5 RETURNING *", [actionTime, eligibility.is_late, eligibility.status, device_id, existing.rows[0].id])).rows[0];
         return (await client.query("INSERT INTO attendance (user_id, company_id, date, check_in_time, is_late, status, clock_in_method, biometric_device_id, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,'biometric',$7,NOW(),NOW()) RETURNING *", [employee_id, companyId, today, actionTime, eligibility.is_late, eligibility.status, device_id])).rows[0];
       });
-      return res.json({ success: true, attendance: result });
+      res.json({ success: true, attendance: result });
+      if(result?.check_in_time){
+        const label=result.status === 'half_day' ? 'Half Day' : result.is_late ? 'Late' : 'Present';
+        void createNotificationForOwners({
+          company_id:companyId,type:'employee_clock_in',idempotency_key:'attendance_clock_in:'+companyId+':'+result.id,
+          title:'Employee Clocked In',
+          message:(employee.rows[0].name||'Employee')+' clocked in at '+formatPolicyTime(result.check_in_time,policy.timezone)+' ('+label+')',
+          priority:result.is_late?'medium':'low',
+          data:{employee_id:employee_id,attendance_id:result.id,url:'/owner/attendance'}
+        }).catch(error=>console.warn('Biometric clock-in notification:',error.message));
+      }
+      return;
     }
 
     if (action === 'clock_out') {
@@ -1106,7 +1117,16 @@ router.post('/biometric/webhook', async (req, res) => {
         return updated.rows[0] || existing.rows[0];
       });
       console.log(`✅ Biometric clock-out: ${employee_id} via ${device_id}`);
-      return res.json({ success: true, attendance: record });
+      res.json({ success: true, attendance: record });
+      if(record?.check_out_time){
+        void createNotificationForOwners({
+          company_id:companyId,type:'employee_clock_out',idempotency_key:'attendance_clock_out:'+companyId+':'+record.id,
+          title:'Employee Clocked Out',
+          message:(employee.rows[0].name||'Employee')+' clocked out at '+formatPolicyTime(record.check_out_time,policy.timezone),
+          priority:'low',data:{employee_id:employee_id,attendance_id:record.id,url:'/owner/attendance'}
+        }).catch(error=>console.warn('Biometric clock-out notification:',error.message));
+      }
+      return;
     }
 
     res.status(400).json({ message: 'Invalid action' });

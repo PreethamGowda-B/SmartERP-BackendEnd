@@ -98,13 +98,15 @@ async function notifyEmployeeAdded(ownerId, companyId, employeeName) {
 /**
  * Triggered when payroll is generated
  */
-async function notifyPayrollGenerated(ownerId, companyId) {
+async function notifyPayrollGenerated(ownerId, companyId, payrollId) {
     return await createNotification({
         user_id: ownerId,
         company_id: companyId,
         type: 'action_payroll',
+        idempotency_key: payrollId ? "owner_payroll:"+companyId+":"+payrollId+":"+ownerId : null,
+        in_app_push_only: true,
         title: "🧾 Payroll Processed",
-        message: "Payroll processed successfully. Your employees will be happy today!",
+        message: "A payroll record was created successfully. Open Payroll to review the record.",
         priority: 'medium',
         data: { url: '/owner/payroll' }
     });

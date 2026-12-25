@@ -59,9 +59,9 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
 
     // Validate employee exists within the same company (case-insensitive, trims, includes all non-owner company staff)
     const employeeResult = await pool.query(
-      `SELECT id, name, email FROM users 
+      `SELECT id, name, email, role FROM users
        WHERE LOWER(TRIM(email)) = LOWER(TRIM($1)) 
-         AND role NOT IN ('owner', 'super_admin') 
+         AND role IN ('employee','hr','admin') AND is_active = TRUE
          AND company_id::text = $2::text`,
       [employee_email, String(req.user.companyId)]
     );
@@ -156,7 +156,7 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
 
     // 📣 Push Notification: Notify owner of payroll creation
     const { notifyPayrollGenerated } = require('../services/smartNotificationService');
-    notifyPayrollGenerated(userId, req.user.companyId || null).catch(e => console.error('Push Error (Owner):', e.message));
+    notifyPayrollGenerated(userId, req.user.companyId || null, payrollRecord.id).catch(e => console.error('Push Error (Owner):', e.message));
 
     // Send notification to employee
     try {
@@ -164,7 +164,9 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
         user_id: employee.id,
         company_id: req.user.companyId,
         type: 'payroll',
-        title: 'Payroll Received',
+        idempotency_key: `payroll_created:${req.user.companyId}:${payrollRecord.id}:${employee.id}`,
+        in_app_push_only: true,
+        title: 'New Payroll Available',
         message: `Your payroll for ${payroll_month}/${payroll_year} has been processed. Total: ₹${total_salary.toFixed(2)}`,
         priority: 'high',
         data: {
@@ -172,7 +174,7 @@ router.post('/', authenticateToken, loadPlan, requireFeature('payroll'), checkPe
           month: payroll_month,
           year: payroll_year,
           total_salary,
-          url: '/employee/payroll'
+          url: employee.role === 'hr' ? '/hr/payroll' : employee.role === 'admin' ? '/owner/payroll' : '/employee/payroll'
         }
       });
 

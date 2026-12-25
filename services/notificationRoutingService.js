@@ -108,89 +108,22 @@ class NotificationRoutingService {
    */
   static async sendAttendanceReminder({ employeeId, companyId, dateStr = null }) {
     if (!employeeId || !companyId) return null;
-
-    // Use current IST date if dateStr not supplied
-    const policy = await AttendancePolicy.getCompanyPolicy(companyId, pool);
-    const targetDate = dateStr || AttendancePolicy.localDate(new Date(), policy.timezone);
-
-    // Check 1: Verify employee role
-    const userRes = await pool.query(
-      `SELECT id, role, name, company_id FROM users WHERE id::text = $1::text`,
-      [String(employeeId)]
-    );
-    const user = userRes.rows[0];
-    if (!user || user.role !== 'employee' || String(user.company_id) !== String(companyId)) {
-      console.log(`🔕 Skipped attendance reminder: User ${employeeId} is role=${user?.role}, not employee.`);
-      return null;
-    }
-
-    // Check 2: Has employee already clocked in today?
-    const attCheck = await pool.query(
-      `SELECT id, check_in_time FROM attendance 
-       WHERE user_id::text = $1::text AND company_id::text = $3::text AND date = $2 AND check_in_time IS NOT NULL
-       LIMIT 1`,
-      [String(employeeId), targetDate, String(companyId)]
-    );
-    if (attCheck.rows.length > 0) {
-      console.log(`🔕 Skipped attendance reminder: Employee ${employeeId} already clocked in on ${targetDate}.`);
-      return null;
-    }
-
-    const idempotencyKey = `att_rem:${employeeId}:${targetDate}`;
-
-    return await createNotification({
-      user_id: employeeId,
-      company_id: companyId,
-      type: NOTIFICATION_EVENTS.ATTENDANCE_REMINDER,
-      title: '⏰ Attendance Reminder',
-      message: "You haven't marked your attendance today. Please clock in for your shift.",
-      priority: 'high',
-      data: { url: '/employee/time', date: targetDate },
-      idempotency_key: idempotencyKey
-    });
+    const policy=await AttendancePolicy.getCompanyPolicy(companyId,pool);
+    const { reminderWindows,insertAttendanceReminders }=require('./operationalReminderService');
+    const window=reminderWindows(new Date(),policy);
+    if(!window.attendanceDue||(dateStr && dateStr!==window.date))return null;
+    const rows=await insertAttendanceReminders(pool,companyId,window,employeeId);
+    require('../utils/notificationHelpers').publishPersistedNotifications(rows);
+    return rows[0]||null;
   }
 
-  /**
-   * Run daily attendance check for all employees in a company who haven't clocked in
-   * during morning work hours (e.g. 9:00 - 10:30 AM IST).
-   * NEVER notifies owners.
-   */
-  static async dispatchDailyAttendanceReminders({ companyId = null, targetDate = null } = {}) {
-    const policy = companyId ? await AttendancePolicy.getCompanyPolicy(companyId, pool) : AttendancePolicy.DEFAULT_ATTENDANCE_POLICY;
-    const today = targetDate || AttendancePolicy.localDate(new Date(), policy.timezone);
-
-    let query = `
-      SELECT u.id, u.company_id, u.name 
-      FROM users u
-      WHERE u.role = 'employee'
-        AND u.company_id IS NOT NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM attendance a
-          WHERE a.user_id::text = u.id::text AND a.company_id::text = u.company_id::text
-            AND a.date = $1 
-            AND a.check_in_time IS NOT NULL
-        )
-    `;
-    const params = [today];
-    if (companyId) {
-      query += ` AND u.company_id::text = $2::text`;
-      params.push(String(companyId));
-    }
-
-    const pendingEmployees = await pool.query(query, params);
-    let sentCount = 0;
-
-    for (const emp of pendingEmployees.rows) {
-      const res = await this.sendAttendanceReminder({
-        employeeId: emp.id,
-        companyId: emp.company_id,
-        dateStr: today
-      });
-      if (res) sentCount++;
-    }
-
-    console.log(`✅ Dispatched attendance reminders: ${sentCount} employees notified for ${today}`);
-    return { notifiedCount: sentCount, totalPending: pendingEmployees.rows.length };
+  static async dispatchDailyAttendanceReminders({companyId=null,targetDate=null}={}) {
+    // Do not replay a historical date or send reminders after the cutoff.
+    if(targetDate && targetDate!==AttendancePolicy.localDate(new Date()))return {notifiedCount:0,totalPending:0};
+    const {runOperationalReminders}=require('./operationalReminderService');
+    const outcome=await runOperationalReminders({queryable:pool,companyId,attendanceOnly:true,
+      publish:require('../utils/notificationHelpers').publishPersistedNotifications});
+    return {notifiedCount:outcome.attendance,totalPending:outcome.attendance};
   }
 
   /**

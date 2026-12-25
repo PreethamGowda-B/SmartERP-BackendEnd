@@ -135,7 +135,7 @@ router.get('/', authenticateToken, async (req, res) => {
                     id, item_name, quantity, unit, urgency, description, status, purchase_status, job_id,
                     requested_by, requested_by_name, created_at, updated_at,
                     reviewed_by, reviewed_at,
-                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id=material_requests.company_id) AS reviewed_by_name
+                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id::text = material_requests.company_id::text) AS reviewed_by_name
                 FROM material_requests
                 WHERE company_id::text = $1::text
                 ORDER BY created_at DESC
@@ -148,7 +148,7 @@ router.get('/', authenticateToken, async (req, res) => {
                     id, item_name, quantity, unit, urgency, description, status, purchase_status, job_id,
                     requested_by, requested_by_name, created_at, updated_at,
                     reviewed_by, reviewed_at,
-                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id=material_requests.company_id) AS reviewed_by_name
+                    (SELECT reviewer.name FROM users reviewer WHERE reviewer.id = material_requests.reviewed_by AND reviewer.company_id::text = material_requests.company_id::text) AS reviewed_by_name
                 FROM material_requests
                 WHERE requested_by::text = $1::text AND company_id::text = $2::text
                 ORDER BY created_at DESC

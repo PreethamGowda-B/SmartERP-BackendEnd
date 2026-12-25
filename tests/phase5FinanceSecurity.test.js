@@ -93,7 +93,7 @@ test('direct API route requests authorize Owner/Admin and deny employee, custome
       return { rows: [{ id: 'invoice-test', company_id: 'company-1', job_title: null }] };
     }
     if (sql.includes('FROM invoices i')) return { rows: [] };
-    if (sql.startsWith('SELECT c.id, c.company_name')) return { rows: [{ id: 'company-1', company_name: 'Test Company', address: null, phone: null, contact_email: null, settings: null }] };
+    if (sql.startsWith('SELECT c.id,') && sql.includes('AS company_name')) return { rows: [{ id: 'company-1', company_name: 'Test Company', address: null, phone: null, contact_email: null, settings: null }] };
     if (/FROM invoice_(items|disputes|activity_logs|payments)/.test(sql)) return { rows: [] };
     return { rows: [] };
   };
@@ -136,7 +136,7 @@ test('direct API route requests authorize Owner/Admin and deny employee, custome
     assert.match(rootQuery.sql, /j\.company_id::text = i\.company_id::text/);
     assert.match(rootQuery.sql, /i\.company_id::text = \$2::text/);
     assert.equal(rootQuery.params[1], 'company-1');
-    const companyQuery = queries.find(({ sql }) => sql.startsWith('SELECT c.id, c.company_name'));
+    const companyQuery = queries.find(({ sql }) => sql.startsWith('SELECT c.id,') && sql.includes('AS company_name'));
     assert.match(companyQuery.sql, /to_jsonb\(c\)->>'address'/);
     assert.match(companyQuery.sql, /to_jsonb\(c\)->'settings'/);
     for (const table of ['invoice_items', 'invoice_disputes', 'invoice_activity_logs', 'invoice_payments']) {

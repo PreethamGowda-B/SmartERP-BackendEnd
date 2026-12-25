@@ -16,6 +16,7 @@ const invoiceService = require('../services/invoiceService');
 const ArCollectionsService = require('../services/arCollectionsService');
 
 const authenticate = authMiddleware.authenticateToken || authMiddleware;
+router.use("/job-profitability",require("./jobActualCosts").reportRouter);
 
 /**
  * GET /api/finance/summary
@@ -31,13 +32,14 @@ router.get('/summary', authenticate, requireFinanceReadAccess, async (req, res) 
          COALESCE(SUM(total_amount), 0) AS total_invoiced,
          COALESCE(SUM(amount_paid), 0)  AS total_paid,
          COALESCE(SUM(amount_due), 0)   AS total_outstanding,
-         COALESCE(SUM(cgst + sgst + igst), 0) AS total_tax_collected,
-         COUNT(*) FILTER (WHERE status = 'issued') AS pending_count,
+         COALESCE(SUM(COALESCE(cgst,0) + COALESCE(sgst,0) + COALESCE(igst,0)), 0) AS total_tax_collected,
+         COUNT(*) FILTER (WHERE amount_due > 0 AND status <> 'disputed') AS pending_count,
          COUNT(*) FILTER (WHERE status = 'paid') AS paid_count,
          COUNT(*) FILTER (WHERE status = 'disputed') AS disputed_count,
          COUNT(*) FILTER (WHERE status = 'sent') AS sent_count
        FROM invoices
-       WHERE company_id = $1 AND is_latest = TRUE`,
+       WHERE company_id = $1 AND is_latest = TRUE
+         AND status IN ('issued','sent','viewed','partially_paid','overdue','paid','disputed')`,
       [companyId]
     );
 
@@ -47,7 +49,7 @@ router.get('/summary', authenticate, requireFinanceReadAccess, async (req, res) 
          COUNT(*) AS overdue_count,
          COALESCE(SUM(amount_outstanding), 0) AS overdue_amount
        FROM ar_collection_schedules
-       WHERE company_id = $1 AND is_paused = FALSE AND due_date < NOW()`,
+       WHERE company_id = $1 AND is_paused = FALSE AND due_date < NOW() AND amount_outstanding > 0`,
       [companyId]
     );
 
@@ -57,7 +59,9 @@ router.get('/summary', authenticate, requireFinanceReadAccess, async (req, res) 
         total_invoiced: parseFloat(invStats.rows[0].total_invoiced),
         total_paid: parseFloat(invStats.rows[0].total_paid),
         total_outstanding: parseFloat(invStats.rows[0].total_outstanding),
+        // Historical field name retained for client compatibility; this is invoiced GST, not collected or remitted tax.
         total_tax_collected: parseFloat(invStats.rows[0].total_tax_collected),
+        total_tax_invoiced: parseFloat(invStats.rows[0].total_tax_collected),
         pending_count: parseInt(invStats.rows[0].pending_count, 10),
         paid_count: parseInt(invStats.rows[0].paid_count, 10),
         disputed_count: parseInt(invStats.rows[0].disputed_count, 10),
@@ -67,8 +71,8 @@ router.get('/summary', authenticate, requireFinanceReadAccess, async (req, res) 
       },
     });
   } catch (err) {
-    console.error('GET /api/finance/summary error:', err.message);
-    return res.status(500).json({ error: err.message });
+    console.error('GET /api/finance/summary error:', err.code || err.name);
+    return res.status(500).json({ error: 'Finance summary unavailable.' });
   }
 });
 

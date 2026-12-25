@@ -4,6 +4,7 @@ const logger = require("../utils/logger");
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/authMiddleware');
 router.use('/:jobId/materials', require('./jobMaterials'));
+router.use('/:jobId/actual-costs',require('./jobActualCosts').jobRouter);
 const { createNotification, createNotificationForCompany, createNotificationForOwners, createCustomerPortalNotification } = require('../utils/notificationHelpers');
 const { sendJobAssignedEmail, sendJobCompletedEmail } = require('../services/emailNotificationService');
 const { body, validationResult } = require('express-validator');

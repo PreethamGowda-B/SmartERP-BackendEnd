@@ -146,6 +146,7 @@ const SERVICE_QUOTATION_LIFECYCLE = {
 };
 const JOB_CLOSEOUT_INTEGRITY = { id: '063_job_closeout_integrity', file: '063_job_closeout_integrity.sql' };
 const JOB_MATERIAL_ALLOCATIONS = { id: '064_job_material_allocations', file: '064_job_material_allocations.sql' };
+const JOB_ACTUAL_COSTS = { id: '065_job_actual_costs', file: '065_job_actual_costs.sql' };
 
 const FORWARD_MIGRATIONS = [
   PRODUCTION_DISPATCH, PRODUCTION_DISPATCH_PRIVILEGES, PRODUCTION_PACKING_WORKFLOW,
@@ -153,7 +154,7 @@ const FORWARD_MIGRATIONS = [
   TIERED_SUPPORT_ENTITLEMENTS, INVOICE_PAYMENT_IDEMPOTENCY, SUPERADMIN_ANNOUNCEMENTS_SETTINGS,
   STAFF_PASSWORD_RESET_OTP_SCOPE, SECURITY_INFRASTRUCTURE_HARDENING_AND_RLS,
   AI_RAG_PERSISTENT_CONVERSATIONS,
-  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE, JOB_CLOSEOUT_INTEGRITY, JOB_MATERIAL_ALLOCATIONS,
+  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE, JOB_CLOSEOUT_INTEGRITY, JOB_MATERIAL_ALLOCATIONS, JOB_ACTUAL_COSTS,
 ];
 
 // Subscription migrations 037/038/039 and the newer 041/042/043 changes require
@@ -173,6 +174,7 @@ const CONTROLLED_MIGRATION_IDS = new Set([
   SERVICE_QUOTATION_LIFECYCLE.id,
   JOB_CLOSEOUT_INTEGRITY.id,
   JOB_MATERIAL_ALLOCATIONS.id,
+  JOB_ACTUAL_COSTS.id,
 ]);
 const STARTUP_MIGRATIONS = FORWARD_MIGRATIONS.filter(
   migration => !CONTROLLED_MIGRATION_IDS.has(migration.id)
@@ -494,6 +496,10 @@ async function assertInvoicePaymentIdempotencySchema(client) {
 }
 
 async function verifyMigration(client, migrationId) {
+  if (migrationId === JOB_ACTUAL_COSTS.id) {
+    const result=await client.query("SELECT (SELECT COUNT(*)::int FROM pg_class WHERE oid IN(to_regclass('public.job_actual_cost_entries'),to_regclass('public.job_cost_reviews')) AND relrowsecurity AND relforcerowsecurity)=2 AS rls, (SELECT COUNT(*)::int FROM pg_policy WHERE (polrelid=to_regclass('public.job_actual_cost_entries') AND polname='job_actual_cost_company') OR (polrelid=to_regclass('public.job_cost_reviews') AND polname='job_cost_reviews_company'))=2 AS policies, (SELECT COUNT(*)::int FROM pg_trigger WHERE ((tgrelid=to_regclass('public.job_actual_cost_entries') AND tgname='job_actual_cost_guard') OR (tgrelid=to_regclass('public.job_cost_reviews') AND tgname='job_cost_review_guard')) AND tgenabled <> 'D')=2 AS guards, EXISTS(SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('public.idx_job_actual_cost_reversal_once') AND indrelid=to_regclass('public.job_actual_cost_entries') AND indisunique AND indpred IS NOT NULL) AS reversals");
+    if(!['rls','policies','guards','reversals'].every(k=>result.rows[0]?.[k]))throw new Error('Job actual cost schema verification failed.');
+  }
   if (migrationId === JOB_MATERIAL_ALLOCATIONS.id) {
     const result = await client.query("SELECT EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('public.job_material_allocations') AND relrowsecurity AND relforcerowsecurity) AS rls, EXISTS(SELECT 1 FROM pg_policy WHERE polrelid=to_regclass('public.job_material_allocations') AND polname='job_material_allocations_company') AS policy, EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public.inventory_items') AND conname='inventory_reserved_quantity_valid' AND convalidated) AS stock_guard, EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.inventory_items') AND tgname='inventory_reserved_stock_guard' AND tgenabled <> 'D') AS unit_guard, EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.job_material_allocations') AND tgname='job_material_history_guard' AND tgenabled <> 'D') AS history_guard, EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='jobs' AND column_name='open_material_reservations' AND is_nullable='NO') AS job_count");
     if (!['rls','policy','stock_guard','unit_guard','history_guard','job_count'].every(k=>result.rows[0]?.[k])) throw new Error('Job material allocation schema verification failed.');
@@ -526,7 +532,7 @@ async function verifyMigration(client, migrationId) {
     }
   }
 
-  if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_RAG_PERSISTENT_CONVERSATIONS.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id, JOB_CLOSEOUT_INTEGRITY.id, JOB_MATERIAL_ALLOCATIONS.id].includes(migrationId)) {
+  if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_RAG_PERSISTENT_CONVERSATIONS.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id, JOB_CLOSEOUT_INTEGRITY.id, JOB_MATERIAL_ALLOCATIONS.id, JOB_ACTUAL_COSTS.id].includes(migrationId)) {
     await assertProductionDispatchSchema(client);
   }
   if (migrationId === PRODUCTION_DISPATCH_PRIVILEGES.id) {
@@ -828,7 +834,7 @@ async function applyForwardMigration(client, { migrationId, sql }) {
         if (preexistingFunction.rows[0]?.exists) names.push('production_reject_history_mutation()');
         throw new Error(`Untracked Production & Dispatch objects already exist (${names.join(', ')}); inspect and reconcile the migration ledger before proceeding.`);
       }
-    } else if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id, JOB_CLOSEOUT_INTEGRITY.id, JOB_MATERIAL_ALLOCATIONS.id].includes(migrationId)) {
+    } else if (![INVOICE_PAYMENT_IDEMPOTENCY.id, SUPERADMIN_ANNOUNCEMENTS_SETTINGS.id, STAFF_PASSWORD_RESET_OTP_SCOPE.id, AI_AUDIT_TELEMETRY_SCHEMA.id, SERVICE_QUOTATION_LIFECYCLE.id, JOB_CLOSEOUT_INTEGRITY.id, JOB_MATERIAL_ALLOCATIONS.id, JOB_ACTUAL_COSTS.id].includes(migrationId)) {
       await assertProductionDispatchSchema(client);
     }
 
@@ -863,7 +869,7 @@ module.exports = {
   SUPERADMIN_ANNOUNCEMENTS_SETTINGS,
   STAFF_PASSWORD_RESET_OTP_SCOPE,
   AI_RAG_PERSISTENT_CONVERSATIONS,
-  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE, JOB_CLOSEOUT_INTEGRITY, JOB_MATERIAL_ALLOCATIONS,
+  AI_AUDIT_TELEMETRY_SCHEMA, SERVICE_QUOTATION_LIFECYCLE, JOB_CLOSEOUT_INTEGRITY, JOB_MATERIAL_ALLOCATIONS, JOB_ACTUAL_COSTS,
   AI_AUDIT_TELEMETRY_COLUMNS,
   AI_AUDIT_LEGACY_COLUMNS,
   AI_AUDIT_REQUIRED_COLUMNS,

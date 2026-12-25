@@ -19,7 +19,7 @@
     "@sentry/node": "^10.43.0",
     "@sentry/profiling-node": "^10.43.0",
     "bcrypt": "^6.0.0",
-    "bullmq": "^5.41.3",
+    "bullmq": "^6.9.1",
     "cloudinary": "^2.11.0",
     "compression": "^1.8.2",
     "cookie-parser": "^1.4.6",

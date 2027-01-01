@@ -39,39 +39,15 @@ Examples:
 
 ## 3. Local Development Setup
 
-### Prerequisites
-- **Node.js**: `v20.x` or `v22.x` (LTS)
-- **PostgreSQL**: `v15+` (local instance or Docker container)
-- **Redis**: Local Redis server or Upstash instance
-- **Docker** (optional): For running local `docker-compose.yml` stack
+Use the [README's local development guide](README.md#local-development) for the current prerequisites, locked dependency install (`npm ci`), environment configuration, and database preparation. Node.js 20 matches CI and the production container; PostgreSQL 15+ and Redis must use disposable local credentials. The default API port is 4000 unless `PORT` overrides it.
 
-### Quickstart
-```bash
-# Clone repository
-git clone https://github.com/PreethamGowda-B/SmartERP-BackendEnd.git
-cd SmartERP-BackendEnd
-
-# Install dependencies
-npm install
-
-# Configure environment
-cp .env.example .env
-# Edit .env with your local database and Redis credentials
-
-# Run database schema / migrations (against your local test database)
-# NEVER run untested migrations against shared or production instances!
-psql -d smarterp_dev -f schema.sql
-
-# Start development server
-npm run dev
-# Server starts on port 5000 (or PORT env)
-```
+The initial schema is not a complete release baseline. Follow the controlled migration prerequisites and explicitly verify the restricted database roles. Do not copy a production database or secret into a development checkout. The supplied Compose stack is not yet a verified turnkey setup.
 
 ---
 
 ## 4. Database & Migration Rules
 
-1. **Numbered Migrations:** Place new SQL migrations under `migrations/` named sequentially (e.g. `046_feature_description.sql`).
+1. **Numbered Migrations:** Place new SQL migrations under `migrations/` named sequentially (e.g. `NNN_feature_description.sql`).
 2. **Transaction Blocks:** Always wrap migration DDL in `BEGIN; ... COMMIT;` with advisory locks to prevent concurrent application races.
 3. **RLS Verification:** When creating tables containing tenant data:
    - Enable and FORCE Row-Level Security:

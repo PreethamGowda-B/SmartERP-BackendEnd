@@ -1,359 +1,281 @@
-# SmartERP Backend (Prozync API)
+# SmartERP — Backend API
 
-[![Node.js](https://img.shields.io/badge/Node.js-22.x_LTS-green?style=flat&logo=node.js)](https://nodejs.org/)
-[![Express.js](https://img.shields.io/badge/Express.js-4.18.2-lightgrey?style=flat&logo=express)](https://expressjs.com/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%2B_with_RLS-336791?style=flat&logo=postgresql)](https://www.postgresql.org/)
-[![Redis](https://img.shields.io/badge/Redis-Upstash_ioredis-DC382D?style=flat&logo=redis)](https://redis.io/)
-[![BullMQ](https://img.shields.io/badge/BullMQ-5.41.3-orange?style=flat)](https://bullmq.io/)
-[![License](https://img.shields.io/badge/License-Proprietary-red?style=flat)]()
+**Multi-tenant ERP for service-based businesses and industrial operations.**
 
-Production-grade, multi-tenant Enterprise Resource Planning (ERP) backend service built with Node.js, Express, PostgreSQL, Redis, and BullMQ. SmartERP powers enterprise operations for small-to-medium manufacturing, precision CNC machining, and industrial field services.
+[![Node.js](https://img.shields.io/badge/Node.js-20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-4-000000?logo=express&logoColor=white)](https://expressjs.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%2B-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Redis](https://img.shields.io/badge/Redis-BullMQ-DC382D?logo=redis&logoColor=white)](https://redis.io/)
 
----
+[SmartERP website](https://prozync.in) · [Next.js frontend](https://github.com/PreethamGowda-B/SmartERP-FrontEnd) · [Design documentation](docs/SMARTERP_BACKEND_AND_FRONTEND_ARCHITECTURE.md)
 
-## Table of Contents
+SmartERP is designed around a single operational workflow: a company receives a customer request, prepares a quotation, assigns a job, records the work and materials consumed, and issues an invoice when the required completion evidence is present. The Express API connects these workflows to people management, inventory, finance, customer service, and an AI assistant.
 
-1. [System Overview & Architecture](#1-system-overview--architecture)
-2. [Verified Technology Stack](#2-verified-technology-stack)
-3. [API Route & Module Inventory](#3-api-route--module-inventory)
-4. [Authentication & Authorization Model](#4-authentication--authorization-model)
-5. [Role-Based Access Control (RBAC) & Permissions](#5-role-based-access-control-rbac--permissions)
-6. [Multi-Tenant Architecture & Company Isolation](#6-multi-tenant-architecture--company-isolation)
-7. [Database Architecture, Schema & Migrations](#7-database-architecture-schema--migrations)
-8. [Subscription Plans & Entitlement Enforcement](#8-subscription-plans--entitlement-enforcement)
-9. [Core Business Modules](#9-core-business-modules)
-10. [Background Jobs & Asynchronous Queues](#10-background-jobs--asynchronous-queues)
-11. [AI Assistant, RAG & Document Lifecycle](#11-ai-assistant-rag--document-lifecycle)
-12. [Storage, Email, Push & External Integrations](#12-storage-email-push--external-integrations)
-13. [Environment Configuration](#13-environment-configuration)
-14. [Local Development Setup](#14-local-development-setup)
-15. [Testing Strategy & Test Execution](#15-testing-strategy--test-execution)
-16. [API Health, Telemetry & Observability](#16-api-health-telemetry--observability)
-17. [Deployment Architecture](#17-deployment-architecture)
-18. [Backup, Recovery & Operational Runbooks](#18-backup-recovery--operational-runbooks)
-19. [Security Controls & Known Limitations](#19-security-controls--known-limitations)
-20. [Troubleshooting Guide](#20-troubleshooting-guide)
-21. [Contributing Standards](#21-contributing-standards)
-22. [License & Attribution](#22-license--attribution)
+The repository contains the backend source, SQL migrations, background processing, and automated regression tests. The hosted product is under active development. Documentation describes source capabilities; it does not certify that every feature, integration or migration is enabled in a running environment.
 
----
+## Architecture
 
-## 1. System Overview & Architecture
+```mermaid
+flowchart LR
+    Client["Next.js portals<br/>Owner, HR, Employee, Customer, Super Admin"]
+    API["Express REST API<br/>/api/v1 and /api"]
+    Auth["Authentication, role checks<br/>and plan entitlements"]
+    Domain["Domain routes and services"]
+    Tenant["Company-scoped database layer"]
+    PG[("PostgreSQL<br/>transactions and row-level policies")]
+    Redis[("Redis<br/>cache, rate limits, BullMQ")]
+    Workers["Background workers<br/>and scheduled tasks"]
+    AI["AI context, planner, tools<br/>and provider adapters"]
+    External["Configured integrations<br/>payments, email, storage, push"]
 
-SmartERP Backend is designed for high reliability, zero data leakage across tenants, and strict financial compliance:
-
-```
-                                 [ Client Request ]
-                                         │
-                                         ▼
-                            [ Cloudflare Edge / SSL ]
-                                         │
-                                         ▼
-                  [ Express Web Server (api.prozync.in:5000) ]
-       ┌─────────────────────────────────┴─────────────────────────────────┐
-       ▼                                 ▼                                 ▼
- [ Security Shield ]             [ JWT Auth Guard ]              [ Tenant Context ]
- (Helmet, CORS, Rate Limit)      (Token verify, OTP hash)        (app.current_company_id)
-       └─────────────────────────────────┬─────────────────────────────────┘
-                                         ▼
-                           [ Domain Route Dispatcher ]
-  ┌───────────────┬───────────────┬───────────────┬───────────────┬──────────────┐
-  ▼               ▼               ▼               ▼               ▼              ▼
-[ Invoices ]   [ Jobs / CNC ]  [ Attendance ]  [ Payroll ]    [ AI Assistant ] [ Super Admin ]
-  └───────────────┴───────────────┴───────────────┴───────────────┴──────────────┘
-                                         │
-                    ┌────────────────────┴────────────────────┐
-                    ▼                                         ▼
-      [ PostgreSQL 15+ Data Tier ]              [ Redis & BullMQ Queue ]
-      - 48 Forward Migrations (57 SQL total)    - Async email dispatch (Resend)
-      - Row-Level Security (RLS)                - Push notifications (FCM)
-      - Append-Only Ledgers                     - Distributed locks & rate limits
-      - Advisory Transaction Locks
+    Client --> API
+    API --> Auth --> Domain
+    Domain --> Tenant --> PG
+    Auth --> Redis
+    Domain --> Redis
+    Redis --> Workers
+    Workers --> Tenant
+    Workers --> External
+    Domain --> External
+    Domain --> AI
+    AI --> Tenant
 ```
 
----
+| Component | Technology | Responsibility |
+|---|---|---|
+| HTTP service | Node.js, Express, JavaScript | Versioned REST routes, validation, security middleware |
+| Relational data | PostgreSQL, `pg` connection pool | Tenanted records, transactions, policies, migration history |
+| Distributed operations | Redis / ioredis, BullMQ, node-cron | Sliding-window limits, invalidation, notifications, audit and webhook jobs |
+| Auth | JWT, bcrypt, Passport Google OAuth | Token lifecycle, account verification, sign-in and permissions |
+| AI | Groq SDK, Gemini adapter, repository-local ReAct engine | Context selection, controlled tool use and model routing |
+| Integrations | Razorpay, Cloudinary, Resend, Firebase Admin | Payments, document/media storage, transactional email and push |
+| Operations | Docker, Sentry, GitHub Actions | Non-root container, error telemetry and CI |
 
-## 2. Verified Technology Stack
+See [package.json](package.json) and [package-lock.json](package-lock.json) for the actual dependencies; the Dockerfile and CI workflow target Node 20.
 
-| Layer | Technology | Version | Purpose in SmartERP |
-| :--- | :--- | :--- | :--- |
-| **Runtime** | Node.js | `22.x LTS` | Event-driven JavaScript runtime engine |
-| **Web Framework** | Express.js | `4.18.2` | REST API routing, middleware chaining, and HTTP lifecycle |
-| **Database** | PostgreSQL | `15+` | Primary relational data store with RLS and full-text search |
-| **DB Client & Pool** | `pg` (node-postgres) | `8.11.0` | Connection pool manager with SSL mode auto-resolution |
-| **Cache & Distributed KV** | Upstash Redis (`ioredis`) | `5.5.0` | Caching, session store, distributed rate limiting |
-| **Job Queue** | BullMQ | `5.41.3` | Background asynchronous task processing |
-| **Authentication** | `jsonwebtoken` / `bcrypt` | `9.0.0` / `5.1.0` | Cryptographic JWT signing and salted password hashing |
-| **OAuth 2.0** | `passport-google-oauth20` | `2.0.0` | Google Single Sign-On integration |
-| **Payments Gateway** | Razorpay SDK | `2.9.6` | Payment orders, webhook verification, and refunds |
-| **Object Storage** | Cloudinary SDK | `1.41.3` | Document and image storage with secure signed URLs |
-| **Transactional Email** | Resend SDK | `6.9.3` | Password reset OTPs, invoice delivery, and alerts |
-| **Mobile Push** | Firebase Admin SDK | `13.6.1` | Push notifications to field employee devices |
-| **AI LLM Inference** | Groq SDK (`groq-sdk`) | `0.7.0` | High-speed LLM inference for the conversational copilot |
-| **Observability** | Sentry (`@sentry/node`) | `10.43.0` | Distributed error tracing and performance profiling |
+## Business workflows
 
----
+| Domain | Source capabilities |
+|---|---|
+| Service operations | Customer records, quotation revisions and approval, job assignments, proof of work, customer acknowledgement, invoice readiness |
+| Job costs and inventory | Material requests, purchase review, stock reservation, partial consumption/release and actual job cost ledger |
+| People operations | Employee profiles, HR, attendance, company-specific policy, leave, payroll and operational notifications |
+| Finance | GST invoicing, payment records, idempotency safeguards, accounts-receivable collections and reporting |
+| Industrial workflows | CNC machine records, manufacturing requests, work orders, production inspection and dispatch |
+| Customer portal | Service requests, job history, messaging, manufacturing requests, machine and document records |
+| SaaS administration | Company and account management, subscription entitlements, support and operational telemetry |
 
-## 3. API Route & Module Inventory
+The server, not the client, decides whether a feature is available and whether a user can access a record. Access depends on the authenticated role, company, record ownership and the configured plan (see [subscription catalog](services/subscriptionCatalog.js) and [plan middleware](middleware/planMiddleware.js)).
 
-The API routes are mounted modularly in [`server.js`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/server.js):
+### From quotation to reviewed job cost
 
-| Mount Path | Source File | Core Operations | Auth Required | Roles Permitted |
-| :--- | :--- | :--- | :--- | :--- |
-| `/api/auth` | `routes/auth.js` | Login, Register, Google OAuth, Refresh, Password Reset OTP | Partial (public endpoints) | All |
-| `/api/owner` | `routes/owner.js` | Executive KPI dashboard, approvals, company settings | **Yes** | `owner`, `admin` |
-| `/api/employees` | `routes/employees.js` | Employee CRUD, department assignments, salary profile | **Yes** | `owner`, `admin`, `hr` |
-| `/api/jobs` | `routes/jobs.js` | Job creation, dispatch, customer linking, progress steps | **Yes** | `owner`, `admin`, `employee` |
-| `/api/attendance`| `routes/attendance.js` | Clock-in/out, GPS check, late resolution, shift audits | **Yes** | All staff roles |
-| `/api/payroll` | `routes/payroll.js` | Salary computation, bonus/deductions, pre-run audit | **Yes** | `owner`, `admin` |
-| `/api/invoices` | `routes/invoices.js` | Direct/walk-in invoice generation, GST splits, payments | **Yes** | `owner`, `admin` |
-| `/api/production`| `routes/production.js` | CNC work orders, quality inspections, dispatch ledgers | **Yes** | `owner`, `admin`, assigned staff |
-| `/api/materials` | `routes/materials.js` | Inventory ledger, stock adjustments, purchase requests | **Yes** | `owner`, `admin`, `employee` |
-| `/api/customer` | `routes/customer.js` | B2B service requests, machine history, invoice payments | **Yes** | `customer` |
-| `/api/notifications` | `routes/notifications.js`| SSE notification stream, mark as read, event delivery | **Yes** | All authenticated |
-| `/api/ai` | `routes/aiPersistence.routes.js` | RAG document ingestion, search, persistent chat sessions | **Yes** | `owner`, `admin` |
-| `/api/superadmin`| `routes/superadmin.js` | Platform tenant management, health metrics, broadcast | **Yes** | `super_admin` |
+```mermaid
+flowchart TD
+    Customer["Customer / service request"] --> Quote["Draft, revise and send quotation"]
+    Quote --> Approved["Record quotation approval"]
+    Approved --> Job["Create one linked job"]
+    Job --> Materials["Material request, reserve and consume"]
+    Job --> Completion["Proof of work and versioned closeout"]
+    Materials --> Completion
+    Completion --> Signoff["Acknowledgement / review"]
+    Signoff --> Invoice["Invoice and payment records"]
+    Materials --> Costs["Actual material, labour, travel and overhead"]
+    Completion --> Costs
+    Costs --> Review["Reviewed job contribution"]
+```
 
----
+Read the implementation notes for [quotations](docs/operations/SMARTERP_QUOTATION_WORKFLOW_PHASE2.md), [service closeout](docs/operations/SMARTERP_SERVICE_CLOSEOUT_PHASE3.md), [material allocations](docs/operations/SMARTERP_JOB_MATERIALS_PHASE4.md) and [actual job costing](docs/operations/SMARTERP_JOB_COSTING_PHASE5.md). These notes preserve the implementation and historical test context rather than acting as a blanket release certification.
 
-## 4. Authentication & Authorization Model
+## Authentication and tenant isolation
 
-1. **JWT Dual-Token Protocol:**
-   - **Access Token:** Short-lived (15–60 minutes) containing `{ id, email, role, company_id }`.
-   - **Refresh Token:** Rotated on use, stored as SHA-256 hash in database table `refresh_tokens`.
-2. **Password & OTP Cryptography:**
-   - Passwords hashed with `bcrypt` (10 rounds).
-   - Password reset OTPs are hashed with SHA-256 before storage; raw OTPs are never stored in the database.
-   - Verification uses `crypto.timingSafeEqual` to eliminate timing attacks.
+The staff and customer authentication domains are deliberately separated. Sign-in supports password credentials and Google OAuth where configured. The token flow uses short-lived access JWTs and rotated refresh tokens; staff and customer browser sessions use HttpOnly token cookies, with secure cookie settings for HTTPS. Refresh tokens are hashed on new issuance, and rotation/revocation, reuse detection and session activity are tracked. Existing legacy sessions may be supported during migration.
 
----
+```mermaid
+sequenceDiagram
+    participant B as Portal
+    participant A as Auth middleware
+    participant DB as Account and membership store
+    participant T as Tenant context
+    participant R as Protected route
+    participant P as PostgreSQL
 
-## 5. Role-Based Access Control (RBAC) & Permissions
+    B->>A: Request with session access token
+    A->>A: Verify JWT and token domain
+    A->>DB: Revalidate active account and membership
+    DB-->>A: Current role and company
+    A->>T: Bind authenticated identity
+    T->>R: Request-scoped tenant context
+    R->>R: Role, ownership and plan checks
+    R->>P: Scoped transaction using app database role
+    P-->>R: Policy-filtered rows
+    R-->>B: Authorized response
+```
 
-The employee API does not implement the previously documented `DEV_ALLOW_UNAUTH_USERS` bypass. Employee routes require a valid authenticated token and company context.
+[Authentication middleware](middleware/authMiddleware.js) checks the persisted role and membership, rather than relying on stale token claims. [Tenant middleware](middleware/tenantContext.js) rejects conflicting company IDs and carries identity through AsyncLocalStorage. [The database adapter](db.js) applies the validated context inside transactions and selects the restricted application or platform-administration database role. PostgreSQL RLS is an additional boundary for protected tables; application-level filters and route authorization remain essential.
 
-Roles are strictly hierarchical and enforced at the route level via [`middleware/authMiddleware.js`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/middleware/authMiddleware.js):
+Platform administration is a separate authorization path, and privileged maintenance/identity lookup is explicit server-side work. Missing tenant identity is not an invitation to bypass policies. The actual database roles, grants and migration state must be validated before releasing any environment containing real customer data.
 
-| Capability / Action | `super_admin` | `owner` | `admin` | `hr` | `employee` | `customer` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Provision / Suspend Tenants | :white_check_mark: | :x: | :x: | :x: | :x: | :x: |
-| Manage Company Financials & Invoices | :x: | :white_check_mark: | :white_check_mark: | :x: | :x: | :x: |
-| Run Payroll & Salary Releases | :x: | :white_check_mark: | :white_check_mark: | :x: | :x: | :x: |
-| Manage Staff & Attendance Adjustments | :x: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :x: | :x: |
-| Punch In/Out (GPS Clock-In) | :x: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :x: |
-| Execute Assigned Manufacturing Jobs | :x: | :white_check_mark: | :white_check_mark: | :x: | :white_check_mark: | :x: |
-| View Owned Job Progress & Invoices | :x: | :x: | :x: | :x: | :x: | :white_check_mark: |
-| AI RAG Document Management | :x: | :white_check_mark: | :white_check_mark: | :x: | :x: | :x: |
+## AI assistant
 
----
+The assistant combines deterministic fast paths for common business queries and a ReAct-style planner for controlled ERP tools. Available provider adapters and the model registry support configured Groq and Gemini connections. Request checks cover role and plan access, prompt validation, business-data scope, model/credit availability and confirmation before protected state-changing actions.
 
-## 6. Multi-Tenant Architecture & Company Isolation
+- [AI routes](routes/ai.routes.js): agent, SSE streaming, confirmed actions and usage/audit interfaces.
+- [AI components](ai/): prompt security, context, planner, provider registry and domain plugins (jobs, attendance, inventory, finance and more).
+- [AI persistence](routes/aiPersistence.routes.js): conversation and document access, server-owned history, document search and lifecycle checks gated by configuration and schema readiness.
 
-SmartERP implements a **shared database, pool-isolated schema** with dual-layer multi-tenancy:
+```mermaid
+flowchart LR
+    Q["Authenticated assistant request"] --> Guard["Prompt / role / plan checks"]
+    Guard --> Context["Scoped business context"]
+    Context --> Planner["Fast path or ReAct planner"]
+    Planner --> Models["Configured model provider"]
+    Planner --> Tools["Permission-checked ERP tools"]
+    Tools --> DB[("Tenanted business data")]
+    Tools --> Approval["Approval for protected writes"]
+    Approval --> DB
+    Planner --> Reply["Response or SSE events"]
+```
 
-1. **Application-Level Scoping:** Middleware extracts `company_id` from the authenticated JWT and automatically binds it to all SQL query parameters.
-2. **Database-Level Row-Level Security (RLS):**
-   - Tables enforce RLS:
-     ```sql
-     ALTER TABLE public.ai_documents ENABLE ROW LEVEL SECURITY;
-     ALTER TABLE public.ai_documents FORCE ROW LEVEL SECURITY;
-     ```
-   - Request connections execute session context setup:
-     ```sql
-     SELECT set_config('app.current_company_id', $1, true);
-     SELECT set_config('app.current_user_id', $2, true);
-     SELECT set_config('app.current_role', $3, true);
-     ```
-   - Cross-tenant queries return 0 rows; cross-tenant writes trigger SQLSTATE `44501`.
+Conversation persistence and document retrieval require their controlled database migrations, configuration and retention controls. Provider availability and integration-specific behavior depend on credentials and runtime configuration. CNC diagnostic guidance and AI-suggested business actions are not a substitute for verified manufacturer documentation or human confirmation.
 
----
+Further reading: [AI implementation tracker](docs/ai/PRODUCTION_IMPLEMENTATION_TRACKER.md), [AI security matrix](docs/ai/SECURITY_MATRIX.md) and [isolated PostgreSQL lifecycle test plan](docs/security/AI_RLS_ISOLATED_POSTGRES_TEST_PLAN.md).
 
-## 7. Database Architecture, Schema & Migrations
+## API map
 
-- **Database Engine:** PostgreSQL 15+ (tested on PostgreSQL 17.6 on aarch64 Linux).
-- **Migration Pipeline:** 48 forward numbered migrations (up to 046) plus 9 legacy/support scripts (57 SQL files total) in `migrations/` tracked by SHA-256 hashes in `app_migration_history`. Migration 046 establishes dedicated maintenance procedures for expired AI document and vector chunk retention.
-- **Append-Only Ledger Tables:**
-  - `production_inspections` & `production_dispatches`: Quality and dispatch ledgers.
-  - Application role `smarterp_app` holds `SELECT, INSERT` privileges without `UPDATE` or `DELETE`, preventing ledger tampering.
+The primary mount is `/api/v1`, with compatibility routes under `/api`. This is a selected source map, not an exhaustive OpenAPI contract. The route files define methods, payloads and access rules.
 
----
+| Example method / path (relative to `/api/v1`) | Implementation |
+|---|---|
+| `GET /health`, `GET /ping` | [server.js](server.js) — database readiness and basic liveness |
+| `POST /auth/login`, `POST /auth/refresh`, `GET /auth/me` | [routes/auth.js](routes/auth.js) |
+| `GET /quotations`, `POST /quotations/:id/approve` | [routes/quotations.js](routes/quotations.js) |
+| `/jobs` | [routes/jobs.js](routes/jobs.js), [routes/proofOfWork.js](routes/proofOfWork.js) |
+| `/attendance`, `/payroll` | [routes/attendance.js](routes/attendance.js), [routes/payroll.js](routes/payroll.js) |
+| `/inventory`, `/material-requests` | [routes/inventory.js](routes/inventory.js), [routes/materialRequests.js](routes/materialRequests.js) |
+| `/invoices`, `/payments` | [routes/invoices.js](routes/invoices.js), [routes/payments.js](routes/payments.js) |
+| `/production`, `/machines` | [routes/production.js](routes/production.js), [routes/machines.js](routes/machines.js) |
+| `/customer` | [routes/customer/index.js](routes/customer/index.js) |
+| `POST /ai/agent`, `POST /ai/agent/stream`, `POST /ai/confirm-action` | [routes/ai.routes.js](routes/ai.routes.js) |
+| `GET /ai/capabilities`, `/ai/conversations`, `/ai/documents` | [routes/aiPersistence.routes.js](routes/aiPersistence.routes.js) |
+| `/admin` | [routes/admin.js](routes/admin.js), restricted platform administration |
 
-## 8. Subscription Plans & Entitlement Enforcement
+## Repository structure
 
-Feature gates are enforced via [`middleware/planMiddleware.js`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/middleware/planMiddleware.js):
+```text
+SmartERP-BackendEnd/
+├── server.js           # Express setup, router mounts, startup and shutdown
+├── db.js               # Transaction-scoped tenant context and database adapter
+├── db-base.js          # PostgreSQL pool and connection configuration
+├── routes/             # Business endpoints, customer portal and webhooks
+├── middleware/         # Authentication, RBAC, context and entitlement checks
+├── controllers/        # Request orchestration
+├── services/           # Business and integration logic
+├── ai/                 # Planner, model providers, plugins and retrieval
+├── jobs/               # BullMQ processing and scheduled operations
+├── migrations/         # Forward SQL migrations and controlled runners
+├── tests/              # Unit, authorization, tenancy and workflow regression tests
+├── docs/               # Architecture, operational and security evidence
+├── .github/workflows/  # CI workflow
+├── schema.sql          # Initial schema (not a complete release baseline)
+└── Dockerfile          # Multi-stage production container
+```
 
-| Feature Key | Starter (Free) | Basic (Growth) | Pro (Scale) | Enterprise |
-| :--- | :---: | :---: | :---: | :---: |
-| Employee Seat Limit | 5 Seats | 25 Seats | 100 Seats | Unlimited |
-| Finance & GST Invoices | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| Automated Payroll Engine | :x: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| CNC Machine Management | :x: | :x: | :white_check_mark: | :white_check_mark: |
-| AI Business Copilot & RAG | :x: | :x: | :white_check_mark: | :white_check_mark: |
+## Local development
 
----
+### Prerequisites
 
-## 9. Core Business Modules
-
-1. **Finance & GST Invoicing:** CGST/SGST (intra-state) vs IGST (inter-state), reverse charge, HSN/SAC summary tables, and payment recording with distributed idempotency protection.
-2. **Production & CNC Dispatch:** Work order planning, quality inspections (accepted vs rework/scrap), packing records, and partial dispatch tracking.
-3. **HR & Attendance:** Geofenced GPS coordinate verification, auto-detection of late arrivals and half-day thresholds, and manual clock-in adjustment approvals.
-4. **Payroll Engine:** Deterministic calculation: `Net Salary = Base + Extra Allowances + Increments - Deductions (Late/Unpaid Leave)`.
-
----
-
-## 10. Background Jobs & Asynchronous Queues
-
-Managed by **BullMQ** over Redis with automatic exponential backoff:
-- **Email Delivery:** Sending transactional emails asynchronously.
-- **Push Notifications:** Firebase FCM message fan-out to employee mobile devices.
-- **Scheduled Daily Audits:** `node-cron` triggers nightly attendance audits and AR overdue invoice reminders at midnight IST.
-
----
-
-## 11. AI Assistant, RAG & Document Lifecycle
-
-- **Architecture:** Document chunking, plain-text extraction, keyword/hybrid search via PostgreSQL tsvector and GIN indexes.
-- **Active Version Isolation:** Migration 045 hides deleted, superseded, and expired records at the database RLS boundary.
-- **Isolated Testing:** Complete verification plan specified in [`docs/security/AI_RLS_ISOLATED_POSTGRES_TEST_PLAN.md`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/docs/security/AI_RLS_ISOLATED_POSTGRES_TEST_PLAN.md).
-
----
-
-## 12. Storage, Email, Push & External Integrations
-
-- **Cloudinary:** Document scans, PDF attachments, and employee avatar images.
-- **Resend:** Transactional email gateway with verified SPF/DKIM records.
-- **Firebase Admin (FCM):** Service account integration for mobile notifications.
-- **Razorpay:** Payment order creation, webhook signature verification (`crypto.createHmac('sha256')`).
-
----
-
-## 13. Environment Configuration
-
-Copy `.env.example` to `.env` and populate configuration variables:
+- Node.js 20 (same major version as CI and the container), npm and Git.
+- A disposable PostgreSQL 15+ database and Redis server reachable only from the development environment.
+- Fresh credentials for the local database, Redis and JWT signing. Do not copy production connection strings or keys into a developer setup.
 
 ```bash
-# Server Port & Environment
-PORT=5000
-NODE_ENV=development
-
-# Database Configuration (PostgreSQL 15+)
-DATABASE_URL=postgres://smarterp_app:your_password@localhost:5432/smarterp_dev
-DB_SSL=false
-
-# Redis Configuration (Upstash / Local)
-REDIS_URL=redis://default:your_redis_password@localhost:6379
-
-# JWT Cryptographic Secrets
-JWT_SECRET=your-256-bit-jwt-access-secret-minimum-32-characters
-JWT_REFRESH_SECRET=your-256-bit-jwt-refresh-secret-minimum-32-characters
-
-# Frontend Origin for CORS Allowlists
-FRONTEND_URL=http://localhost:3000
-
-# Razorpay Payment Gateway (Test or Live Credentials)
-RAZORPAY_KEY_ID=rzp_test_yourKeyId
-RAZORPAY_KEY_SECRET=yourRazorpaySecret
-
-# Transactional Email (Resend)
-RESEND_API_KEY=re_yourResendApiKey
-EMAIL_FROM=notifications@prozync.in
-
-# Cloudinary Media Storage
-CLOUDINARY_CLOUD_NAME=your_cloud_name
-CLOUDINARY_API_KEY=your_api_key
-CLOUDINARY_API_SECRET=your_api_secret
-
-# AI Engine (Groq SDK)
-GROQ_API_KEY=gsk_yourGroqApiKey
-```
-
----
-
-## 14. Local Development Setup
-
-```bash
-# 1. Clone repository
 git clone https://github.com/PreethamGowda-B/SmartERP-BackendEnd.git
 cd SmartERP-BackendEnd
-
-# 2. Install dependencies
-npm install
-
-# 3. Configure environment
+npm ci
 cp .env.example .env
-
-# 4. Initialize schema on your local PostgreSQL database
-psql -d smarterp_dev -f schema.sql
-
-# 5. Start development server
-npm run dev
 ```
 
----
+Edit the local `.env` using fresh credentials. For example, set `PORT=4000`, `NODE_ENV=development` and use a loopback origin matching the frontend. The database migration and role preparation below is required before using protected ERP routes. Do not treat successful process startup as confirmation of a release-ready schema.
 
-## 15. Testing Strategy & Test Execution
+### Configuration
+
+Use [`.env.example`](.env.example) for configuration names. The production validator in [utils/envValidator.js](utils/envValidator.js) checks required database, Redis and JWT settings. Keep integration settings unset unless you intend to exercise that integration in a sandbox.
+
+| Area | Environment variable names |
+|---|---|
+| Core | `NODE_ENV`, `PORT`, `DATABASE_URL`, `DB_SSL`, `REDIS_URL` |
+| Auth and browser origins | `JWT_SECRET`, `JWT_REFRESH_SECRET`, `CUSTOMER_JWT_SECRET`, `FRONTEND_ORIGIN`, `CUSTOMER_PORTAL_ORIGIN`, `SUPERADMIN_FRONTEND_ORIGIN` |
+| OAuth | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
+| Email and push | `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `FIREBASE_SERVICE_ACCOUNT` (or the individual Firebase variables from the example) |
+| Storage and payments | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` |
+| AI | `AI_PROVIDER`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `AI_AUDIT_HMAC_SECRET`, `AI_PERSISTENCE_ENABLED` and applicable retention variables |
+| Operations | `SENTRY_DSN`, `WEB_CONCURRENCY`, `DB_POOL_MAX` |
+
+Generate independent secrets locally (at least 32 characters for production access/refresh signing) and store production secrets outside Git. Browser origins, callback endpoints and cookie behavior must agree with your environment's HTTPS and CORS configuration.
+
+### Database and migrations
+
+The [initial schema](schema.sql) and [schema updates](migrations/schema_updates.sql) establish a starting point, not the entire modern release schema. On a freshly created **disposable** local database, a developer can begin with the initial schema via PostgreSQL's client (replace the local database name if needed):
 
 ```bash
-# 1. Run core unit tests (payroll, attendance, JWT auth, RBAC, tenant logic)
-npm test
-# Result: 84/84 tests pass
-
-# 2. Run domain security & AI test suites
-node --test tests/aiPersistence.test.js tests/aiPersistenceReadiness.test.js tests/aiDocumentPipeline.test.js tests/productionDispatchDomain.test.js tests/notification_security.test.js
-# Result: 67/67 tests pass
-
-# 3. Run all tests with force exit
-npm run test:all
+psql -d smarterp_dev -v ON_ERROR_STOP=1 -f schema.sql
 ```
 
----
+Provision and verify the required restricted database roles and policies, review migration prerequisites, and apply the appropriate release-specific forward migrations before testing business routes. Do not execute every SQL file alphabetically: support scripts, proposed migrations, rollback files and controlled migrations have different purposes.
 
-## 16. API Health, Telemetry & Observability
+The [forward migration runner](migrations/forwardMigrationRunner.js) tracks applied migration checksums. Its command `npm run migrate` only executes the defined startup-safe subset; controlled migrations are intentionally excluded. Newer quotation, closeout, inventory allocation and job costing changes are represented by migrations 062–065 and need the controlled preflight. Historical migrations must remain immutable after rollout.
 
-- **Health Endpoint:** `GET /health` returns server uptime, active database connection status, and Redis health.
-- **Error Tracking:** Integrated Sentry middleware catches unhandled exceptions, sanitizes sensitive parameters, and forwards stack traces with tenant context.
+Use the [phase 6 isolated rehearsal](docs/operations/SMARTERP_RELEASE_REHEARSAL_PHASE6.md), [phase 7 release preflight](docs/operations/SMARTERP_RELEASE_PREFLIGHT_PHASE7.md), [subscription runbook](docs/operations/subscription-migration-037-runbook.md), [invoice payment rollout](docs/operations/payment-idempotency-039-rollout.md) and [AI migration guide](docs/operations/SMARTERP_AI_RLS_MIGRATION_044_045_MANUAL_GUIDE.md) to establish the relevant baseline. The repository does not currently provide a single verified clean-install command covering every migration and integration.
 
----
+### Start the API
 
-## 17. Deployment Architecture
+Once the local environment and database baseline are ready:
 
-- **Hosting Platform:** Containerized deployment on **Render.com** (Docker) with custom domain routing at `api.prozync.in`.
-- **Docker Build:** Multi-stage production [`Dockerfile`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/Dockerfile) running as non-root user.
-- **Edge Security:** Cloudflare DDoS mitigation, HTTP/3 (QUIC) edge support, and SSL termination.
+```bash
+npm run dev
+# Default API port is 4000; PORT can override it.
+curl http://localhost:4000/ping
+curl http://localhost:4000/health
+```
 
----
+`/ping` is a liveness response; `/health` checks database connectivity. If browser access fails locally, verify the origin allowlist, the frontend API environment and cookie/security settings rather than disabling authentication. The supplied Docker Compose file is a development scaffold: its backend command references a helper not tracked here and is not a verified turnkey local stack. Prefer the explicit steps until that scaffold is repaired.
 
-## 18. Backup, Recovery & Operational Runbooks
+## Background processing and integrations
 
-- **Verified Backup Dump:** `C:\Users\ADMIN\Desktop\SMARTERP-BACKUP\smarterp-production-verified.dump` (SHA-256: `9223359362FE5F72595B58C3E7D9B16309C6984060C5957BE29A1DF9DEA6EC62`).
-- **Operational Procedures:** Detailed runbooks in [`docs/operations/`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/docs/operations/).
+[Queue definitions](utils/queue.js) and [workers](jobs/workers.js) handle notification tasks, audit events and webhook retries using Redis and BullMQ. Scheduled work is separate from the request lifecycle. The [background worker policy](utils/backgroundWorkerPolicy.js) ensures only the designated worker in a production cluster owns scheduled jobs; single-service development behavior is configuration-dependent.
 
----
+Transactional email, Firebase notifications, Cloudinary storage and Razorpay payment flows each require separately configured integration credentials. Use sandbox or synthetic records to verify them. [Operational notification notes](docs/operations/OPERATIONAL_NOTIFICATIONS.md) document company-timing reminders and role-targeted events.
 
-## 19. Security Controls & Known Limitations
+## Test and verification
 
-- **Least Privilege Role:** `smarterp_app` possesses `NOSUPERUSER` and `NOBYPASSRLS`.
-- **Append-Only Enforcement:** Inspection and dispatch ledger updates fail closed with SQLSTATE `42501` if attempted via the application role.
-- **Known Limitation:** Deleting expired vector chunks requires the companion maintenance routine (`ai_purge_expired_retention`) detailed in [`docs/security/AI_RLS_ISOLATED_POSTGRES_TEST_PLAN.md`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/docs/security/AI_RLS_ISOLATED_POSTGRES_TEST_PLAN.md).
+```bash
+npm test
+npm run test:all
+npm run test:rls
+npm audit --omit=dev
+```
 
----
+The scripts in [package.json](package.json) use Node's built-in test runner. `npm test` runs the core unit suite; the full suite includes authorization, workflow, migrations and other integration checks. RLS and selected SQL integrations need a genuinely isolated database and the disposable-database guard's explicit opt-in (`SMARTERP_DISPOSABLE_TEST_DB=true`, `TEST_DATABASE_URL` and the corresponding test identity settings). Read [the test database guard](tests/helpers/disposableDatabaseGuard.js) before using these checks. Some suites require specific fixture modules; skipped integration tests are not passing integration tests.
 
-## 20. Troubleshooting Guide
+The [Backend CI workflow](.github/workflows/ci.yml) runs the unit suite and dependency advisory audit. Main-branch smoke tests target the configured API after deployment. Use synthetic credentials and obtain approval before running any live authenticated smoke test or business mutation.
 
-- **Database Connection Rejection (`ECONNREFUSED` / `SSL error`):**
-  - Verify `DATABASE_URL` format. For cloud PostgreSQL (e.g. Supabase), set `DB_SSL=true`.
-- **Payment Verification Failure:**
-  - Verify `RAZORPAY_KEY_SECRET` matches your Razorpay webhook dashboard.
+For release evidence, use the [isolated browser acceptance notes](docs/operations/SMARTERP_BROWSER_ACCEPTANCE_PHASE7.md) and current staging results. Do not infer current production tests, integration success or universal security from older evidence.
 
----
+## Deployment and maintenance
 
-## 21. Contributing Standards
+The [Dockerfile](Dockerfile) uses a multi-stage Node 20 build, installs production dependencies and runs the service as a non-root user. A configured deployment platform such as Render supplies the runtime environment, database/Redis access and health checks; the frontend is deployed separately. The API supports clustered workers, graceful shutdown and Sentry integration where configured.
 
-Review [`CONTRIBUTING.md`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/CONTRIBUTING.md) and [`SECURITY.md`](file:///c:/Users/ADMIN/Desktop/SMARTERP/SmartERP-BackendEnd/SECURITY.md) before submitting code.
+**Release checklist:** confirm schema baseline and backup/restore plan; run the isolated regression suite; validate tenant and role boundaries with two synthetic companies; test configured integrations independently; check liveness and database connectivity; monitor the release using approved operational procedures. Never enable startup maintenance or execute controlled migrations on a shared database without review.
 
----
+## Security and limitations
 
-## 22. License & Attribution
+- Keep the least-privilege database roles, tenant-scoped access and current membership checks in place. Never bypass authorization in the client for convenience.
+- Verify configuration-dependent webhook, OAuth, email, AI, Chrome/push and payment paths individually in a staging or sandbox account.
+- Local setup and deployment are separate verification tasks. The current Docker Compose scaffold and migration bootstrap need further integration work before claiming one-command development.
+- Dependency audits and source checks are necessary but are not security certification. Review current dependency advisories, add integration coverage for critical changes, and disclose findings privately following [SECURITY.md](SECURITY.md).
 
-Copyright &copy; 2026 SmartERP Technologies (Prozync). All rights reserved.<br>
-Unauthorized copying, modification, or distribution is strictly prohibited.
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, immutable migrations and test expectations. Keep source and infrastructure changes scoped; never include user data or credentials in a commit, public issue, screenshot or test fixture.
+
+Built and maintained by [Preetham Gowda B](https://github.com/PreethamGowda-B) as part of [SmartERP / Prozync Innovations](https://prozync.in). This repository is public for engineering review; no open-source license file is included in the inspected source.
